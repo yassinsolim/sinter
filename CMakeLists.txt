@@ -37,7 +37,9 @@ if(BASALT_BACKEND STREQUAL "METAL")
     SOURCES
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemv_quant.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemm_nax.metal
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/norm_rope.metal)
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/norm_rope.metal
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gdn.metal
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/moe_qwen4.metal)
 
   add_library(sinter_metal STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/metal_runtime.mm)
   target_include_directories(sinter_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

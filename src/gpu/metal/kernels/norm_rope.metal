@@ -71,7 +71,8 @@ struct RopeParams {
     float theta;
 };
 
-// Partial interleaved RoPE in-place on [n_tokens, n_heads, head_dim]
+// Partial NeoX RoPE in-place on [n_tokens, n_heads, head_dim], matching basalt native_rope.cu:64-66:
+// pairs element `pair` with `pair + rope_dim / 2` for pair in [0, rope_dim / 2).
 kernel void rope_partial_f32(
     device float*          qk   [[buffer(0)]],
     device const int32_t*  pos  [[buffer(1)]],
@@ -81,17 +82,18 @@ kernel void rope_partial_f32(
     const uint pair = gid.x;
     const uint head = gid.y;
     const uint tok  = gid.z;
-    if (pair >= (p.rope_dim >> 1) || head >= p.n_heads || tok >= p.n_tokens) return;
+    const uint half_rot = p.rope_dim >> 1;
+    if (pair >= half_rot || head >= p.n_heads || tok >= p.n_tokens) return;
 
     const float position = float(pos[tok]);
-    const float freq = pow(p.theta, -float(2u * pair) / float(p.rope_dim));
+    const float freq = precise::pow(p.theta, -float(2u * pair) / float(p.rope_dim));
     const float angle = position * freq;
-    const float c = cos(angle);
-    const float s = sin(angle);
+    const float c = precise::cos(angle);
+    const float s = precise::sin(angle);
 
-    const ulong base = (ulong(tok) * ulong(p.n_heads) + ulong(head)) * ulong(p.head_dim) + ulong(2u * pair);
-    const float x0 = qk[base];
-    const float x1 = qk[base + 1u];
-    qk[base]      = x0 * c - x1 * s;
-    qk[base + 1u] = x0 * s + x1 * c;
+    const ulong base = (ulong(tok) * ulong(p.n_heads) + ulong(head)) * ulong(p.head_dim);
+    const float a = qk[base + pair];
+    const float b = qk[base + pair + half_rot];
+    qk[base + pair]            = a * c - b * s;
+    qk[base + pair + half_rot] = a * s + b * c;
 }

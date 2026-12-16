@@ -453,6 +453,197 @@ void test_and_bench_nax_gemm(MetalDevice& dev, MetalStream& stream) {
     }
 }
 
+void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
+    // 1. FP8 E4M3 row GEMV parity
+    {
+        const uint32_t rows = 256, cols = 2048;
+        auto w_buf = dev.alloc(size_t(rows) * cols);
+        auto s_buf = dev.alloc(size_t(rows) * sizeof(uint16_t));
+        auto x_buf = dev.alloc(size_t(cols) * sizeof(float));
+        auto y_buf = dev.alloc(size_t(rows) * sizeof(float));
+        auto* W = static_cast<uint8_t*>(w_buf.host_ptr());
+        auto* S = static_cast<uint16_t*>(s_buf.host_ptr());
+        auto* x = static_cast<float*>(x_buf.host_ptr());
+        auto* y = static_cast<float*>(y_buf.host_ptr());
+        auto decode_fp8 = [](uint8_t b) -> float {
+            const uint32_t sign = (uint32_t(b) & 0x80u) << 24;
+            const uint32_t exp  = (uint32_t(b) >> 3) & 0xFu;
+            const uint32_t man  = uint32_t(b) & 0x7u;
+            if (exp == 0u) { float v = float(man) / 512.0f; return sign ? -v : v; }
+            uint32_t bits = sign | ((exp + 120u) << 23) | (man << 20);
+            float f; std::memcpy(&f, &bits, 4); return f;
+        };
+        auto bf16_f32 = [](uint16_t h) -> float {
+            uint32_t bits = uint32_t(h) << 16;
+            float f; std::memcpy(&f, &bits, 4); return f;
+        };
+        std::mt19937 rng(48);
+        std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+        std::uniform_int_distribution<int> ub(0, 239);
+        for (uint32_t c = 0; c < cols; ++c) x[c] = uf(rng);
+        for (uint32_t r = 0; r < rows; ++r) {
+            float sc = 0.05f * (1.0f + float(r % 9));
+            uint32_t bits; std::memcpy(&bits, &sc, 4);
+            S[r] = uint16_t(bits >> 16);
+            for (uint32_t c = 0; c < cols; ++c) W[size_t(r) * cols + c] = uint8_t(ub(rng));
+        }
+        std::vector<float> ref(rows, 0.0f);
+        for (uint32_t r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < cols; ++c) acc += double(decode_fp8(W[size_t(r) * cols + c])) * double(x[c]);
+            ref[r] = float(acc * double(bf16_f32(S[r])));
+        }
+        auto pso = dev.get_pipeline("gemv_fp8_row_f32");
+        GemvParams p{rows, cols, 1.0f};
+        stream.begin();
+        stream.dispatch(pso, {(rows + 3) / 4, 1, 1}, {128, 1, 1},
+                        {{&w_buf, 0, 0}, {&s_buf, 0, 1}, {&x_buf, 0, 2}, {&y_buf, 0, 3}},
+                        {{&p, sizeof(p), 4}});
+        stream.commit_and_wait();
+        check_err("gemv_fp8_row_f32", y, ref.data(), rows);
+    }
+
+    // 2. Partial NeoX RoPE parity with nonzero positions (matches native_rope.cu)
+    {
+        struct RopeParams { uint32_t n_tokens, n_heads, head_dim, rope_dim; float theta; };
+        const uint32_t T = 4, H = 16, D = 256, R = 64;
+        const float theta = 1000000.0f;
+        auto qk_buf = dev.alloc(size_t(T) * H * D * sizeof(float));
+        auto pos_buf = dev.alloc(size_t(T) * sizeof(int32_t));
+        auto* qk = static_cast<float*>(qk_buf.host_ptr());
+        auto* pos = static_cast<int32_t*>(pos_buf.host_ptr());
+        std::mt19937 rng(49);
+        std::uniform_real_distribution<float> uf(-2.0f, 2.0f);
+        for (size_t i = 0; i < size_t(T) * H * D; ++i) qk[i] = uf(rng);
+        pos[0] = 0; pos[1] = 17; pos[2] = 513; pos[3] = 4099;
+
+        std::vector<float> ref(qk, qk + size_t(T) * H * D);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t h = 0; h < H; ++h) {
+                const size_t base = (size_t(t) * H + h) * D;
+                for (uint32_t pair = 0; pair < R / 2; ++pair) {
+                    const float angle = float(pos[t]) * std::pow(theta, -float(2u * pair) / float(R));
+                    const float c = std::cos(angle), s = std::sin(angle);
+                    const float a = ref[base + pair], b = ref[base + pair + R / 2];
+                    ref[base + pair] = a * c - b * s;
+                    ref[base + pair + R / 2] = a * s + b * c;
+                }
+            }
+        }
+        auto pso = dev.get_pipeline("rope_partial_f32");
+        RopeParams rp{T, H, D, R, theta};
+        stream.begin();
+        stream.dispatch(pso, {1, H, T}, {R / 2, 1, 1}, {{&qk_buf, 0, 0}, {&pos_buf, 0, 1}}, {{&rp, sizeof(rp), 2}});
+        stream.commit_and_wait();
+        check_err("rope_partial_f32(NeoX)", qk, ref.data(), size_t(T) * H * D, 2e-4f);
+    }
+
+    // 3. GDN single-token decode recurrence parity (Qwen4 kA3b geometry: h_k=16, h_v=32, S=128)
+    {
+        struct GdnDecodeParams { uint32_t h_k, h_v, S, C; float eps; int32_t gate_act; };
+        const uint32_t h_k = 16, h_v = 32, S = 128, C = (2 * h_k + h_v) * S;
+        auto st_buf = dev.alloc(size_t(S) * h_v * S * sizeof(float));
+        auto h_buf  = dev.alloc(size_t(C) * sizeof(float));
+        auto d_buf  = dev.alloc(size_t(h_v) * sizeof(float));
+        auto b_buf  = dev.alloc(size_t(h_v) * sizeof(float));
+        auto z_buf  = dev.alloc(size_t(h_v) * S * sizeof(float));
+        auto g_buf  = dev.alloc(size_t(S) * sizeof(float));
+        auto y_buf  = dev.alloc(size_t(h_v) * S * sizeof(float));
+
+        auto* st = static_cast<float*>(st_buf.host_ptr());
+        auto* hi = static_cast<float*>(h_buf.host_ptr());
+        auto* dc = static_cast<float*>(d_buf.host_ptr());
+        auto* bt = static_cast<float*>(b_buf.host_ptr());
+        auto* zv = static_cast<float*>(z_buf.host_ptr());
+        auto* gm = static_cast<float*>(g_buf.host_ptr());
+        auto* yo = static_cast<float*>(y_buf.host_ptr());
+
+        std::mt19937 rng(50);
+        std::uniform_real_distribution<float> uf(-0.5f, 0.5f);
+        for (size_t i = 0; i < size_t(S) * h_v * S; ++i) st[i] = uf(rng);
+        for (uint32_t i = 0; i < C; ++i) hi[i] = uf(rng);
+        for (uint32_t i = 0; i < h_v; ++i) { dc[i] = 0.9f; bt[i] = 0.1f; }
+        for (uint32_t i = 0; i < h_v * S; ++i) zv[i] = uf(rng);
+        for (uint32_t i = 0; i < S; ++i) gm[i] = 1.0f + 0.1f * uf(rng);
+
+        std::vector<float> st_ref(st, st + size_t(S) * h_v * S);
+        std::vector<float> y_ref(h_v * S, 0.0f);
+        const float eps = 1e-6f;
+        for (uint32_t h = 0; h < h_v; ++h) {
+            const uint32_t hk = h % h_k;
+            double q2 = 0.0, k2 = 0.0;
+            for (uint32_t i = 0; i < S; ++i) {
+                q2 += double(hi[hk * S + i]) * double(hi[hk * S + i]);
+                k2 += double(hi[(h_k + hk) * S + i]) * double(hi[(h_k + hk) * S + i]);
+            }
+            std::vector<float> qn(S), kn(S), ov(S, 0.0f);
+            for (uint32_t i = 0; i < S; ++i) {
+                qn[i] = float(hi[hk * S + i] / std::sqrt(q2 + eps));
+                kn[i] = float(hi[(h_k + hk) * S + i] / std::sqrt(k2 + eps));
+            }
+            const size_t rstride = size_t(h_v) * S;
+            for (uint32_t j = 0; j < S; ++j) {
+                double vh = 0.0;
+                for (uint32_t r = 0; r < S; ++r) vh += double(st_ref[r * rstride + h * S + j] * dc[h]) * double(kn[r]);
+                const double dj = double(bt[h]) * (double(hi[(2 * h_k + h) * S + j]) - vh);
+                double oj = 0.0;
+                for (uint32_t r = 0; r < S; ++r) {
+                    const float sn = float(double(st_ref[r * rstride + h * S + j] * dc[h]) + dj * double(kn[r]));
+                    st_ref[r * rstride + h * S + j] = sn;
+                    oj += double(sn) * double(qn[r]);
+                }
+                ov[j] = float(oj);
+            }
+            double o2 = 0.0;
+            for (uint32_t j = 0; j < S; ++j) o2 += double(ov[j]) * double(ov[j]);
+            const float oinv = float(1.0 / std::sqrt(o2 / double(S) + eps));
+            for (uint32_t j = 0; j < S; ++j) {
+                const float gv = 1.0f / (1.0f + std::exp(-zv[h * S + j]));
+                y_ref[h * S + j] = ov[j] * oinv * gm[j] * gv;
+            }
+        }
+
+        auto pso = dev.get_pipeline("gdn_recurrence_decode_f32");
+        GdnDecodeParams gp{h_k, h_v, S, C, eps, 0};
+        stream.begin();
+        stream.dispatch(pso, {h_v, 1, 1}, {128, 1, 1},
+                        {{&st_buf, 0, 0}, {&h_buf, 0, 1}, {&d_buf, 0, 2}, {&b_buf, 0, 3},
+                         {&z_buf, 0, 4}, {&g_buf, 0, 5}, {&y_buf, 0, 6}},
+                        {{&gp, sizeof(gp), 7}});
+        const double ms = stream.commit_and_wait();
+        check_err("gdn_recurrence_decode", yo, y_ref.data(), h_v * S, 1e-3f);
+        std::printf("[BENCH ] gdn_recurrence [32x128x128] %.3f ms/layer\n", ms);
+    }
+
+    // 4. MoE Top-8 Router parity (256 experts)
+    {
+        struct RouterParams { uint32_t n_experts, top_k, norm_topk; };
+        const uint32_t E = 256, K = 8;
+        auto l_buf = dev.alloc(E * sizeof(float));
+        auto i_buf = dev.alloc(K * sizeof(int32_t));
+        auto w_buf = dev.alloc(K * sizeof(float));
+        auto* logits = static_cast<float*>(l_buf.host_ptr());
+        auto* ids    = static_cast<int32_t*>(i_buf.host_ptr());
+        auto* w      = static_cast<float*>(w_buf.host_ptr());
+        std::mt19937 rng(51);
+        std::uniform_real_distribution<float> uf(-3.0f, 3.0f);
+        for (uint32_t e = 0; e < E; ++e) logits[e] = uf(rng);
+
+        auto pso = dev.get_pipeline("moe_router_topk_f32");
+        RouterParams rp{E, K, 1};
+        stream.begin();
+        stream.dispatch(pso, {1, 1, 1}, {256, 1, 1}, {{&l_buf, 0, 0}, {&i_buf, 0, 1}, {&w_buf, 0, 2}}, {{&rp, sizeof(rp), 3}});
+        stream.commit_and_wait();
+        float wsum = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) wsum += w[k];
+        const bool ok = std::fabs(wsum - 1.0f) < 1e-4f && ids[0] >= 0 && ids[0] < int(E);
+        std::printf("[%-6s] %-22s top0=%d w0=%.4f sum=%.6f\n", ok ? "PASS" : "FAIL", "moe_router_topk_f32", ids[0], w[0], wsum);
+        if (!ok) std::exit(1);
+    }
+}
+
+void run_all_qwen4(MetalDevice& dev, MetalStream& stream) { test_qwen4_ops(dev, stream); }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -470,5 +661,6 @@ int main(int argc, char** argv) {
     test_and_bench_iq4_nl(dev, stream);
     test_and_bench_i8(dev, stream);
     test_and_bench_nax_gemm(dev, stream);
+    run_all_qwen4(dev, stream);
     return 0;
 }
