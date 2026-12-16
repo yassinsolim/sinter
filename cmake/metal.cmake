@@ -3,7 +3,7 @@
 find_program(SINTER_XCRUN xcrun REQUIRED)
 
 function(sinter_add_metallib target)
-  cmake_parse_arguments(_ml "" "OUTPUT_NAME" "SOURCES;INCLUDE_DIRS" ${ARGN})
+  cmake_parse_arguments(_ml "" "OUTPUT_NAME" "SOURCES;INCLUDE_DIRS;HEADERS" ${ARGN})
   if(NOT _ml_OUTPUT_NAME)
     set(_ml_OUTPUT_NAME "${target}.metallib")
   endif()
@@ -20,7 +20,7 @@ function(sinter_add_metallib target)
       COMMAND ${SINTER_XCRUN} -sdk macosx metal
               -std=metal4.0 -O3 -ffast-math -mmacosx-version-min=26.0
               ${_inc_flags} -c "${_src}" -o "${_air}"
-      DEPENDS "${_src}"
+      DEPENDS "${_src}" ${_ml_HEADERS}
       COMMENT "Compiling Metal 4 shader ${_name}.metal"
       VERBATIM)
     list(APPEND _air_files "${_air}")

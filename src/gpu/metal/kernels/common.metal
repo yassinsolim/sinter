@@ -24,9 +24,13 @@ constant float kIQ4NLLut[16] = {
 };
 
 // Decode unsigned FP8 E4M3 (UE4M3, bias 7, no sign bit) scale byte to float.
+// Decode unsigned FP8 E4M3 (UE4M3, bias 7) scale byte to float, matching ggml_quants.c:1517-1523:
+// bit 7 is ignored, and 0x00 / 0x7F (0x80 / 0xFF) decode to 0.0f (NaN -> 0).
 inline float decode_ue4m3(uchar b) {
-    const uint exp = (b >> 3) & 0xFu;
-    const uint man = b & 0x7u;
+    const uint x = uint(b) & 0x7Fu;
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const uint exp = (x >> 3) & 0xFu;
+    const uint man = x & 0x7u;
     if (exp == 0u) {
         return float(man) * (1.0f / 512.0f);
     }

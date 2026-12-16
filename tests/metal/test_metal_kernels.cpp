@@ -25,9 +25,13 @@ static constexpr float kIQ4NL[16] = {
        1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
 };
 
+// Matches upstream ggml_quants.c:1517-1523 (ggml_ue4m3_to_fp32 * 2, since kE2M1 is un-doubled):
+// bit 7 ignored, 0x00 / 0x7F / 0x80 / 0xFF map to 0.0f.
 float decode_ue4m3_cpu(uint8_t b) {
-    const uint32_t exp = (b >> 3) & 0xFu;
-    const uint32_t man = b & 0x7u;
+    const uint32_t x = uint32_t(b) & 0x7Fu;
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
     if (exp == 0u) return float(man) * (1.0f / 512.0f);
     const uint32_t bits = ((exp + 120u) << 23) | (man << 20);
     float f = 0.0f;
@@ -72,16 +76,31 @@ struct GemmParams {
     int32_t K;
 };
 
-void check_err(const char* name, const float* got, const float* ref, size_t n, float tol = 1e-3f) {
-    float max_abs = 0.0f;
-    float max_rel = 0.0f;
+bool check_err_soft(const float* got, const float* ref, size_t n, float tol, float& max_abs, float& max_rel, bool& nonfinite) {
+    max_abs = 0.0f;
+    max_rel = 0.0f;
+    nonfinite = false;
     for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            nonfinite = true;
+            return false;
+        }
         const float a = std::fabs(got[i] - ref[i]);
         const float r = a / std::max(1e-3f, std::fabs(ref[i]));
         max_abs = std::max(max_abs, a);
         max_rel = std::max(max_rel, r);
     }
-    const bool ok = (max_rel <= tol) || (max_abs <= tol);
+    return (max_rel <= tol) || (max_abs <= tol);
+}
+
+void check_err(const char* name, const float* got, const float* ref, size_t n, float tol = 1e-3f) {
+    float max_abs = 0.0f, max_rel = 0.0f;
+    bool nonfinite = false;
+    const bool ok = check_err_soft(got, ref, n, tol, max_abs, max_rel, nonfinite);
+    if (nonfinite) {
+        std::printf("[FAIL  ] %-22s non-finite element detected (NaN/Inf)\n", name);
+        std::exit(1);
+    }
     std::printf("[%-6s] %-22s max_abs=%.6f  max_rel=%.6f\n", ok ? "PASS" : "FAIL", name, max_abs, max_rel);
     if (!ok) std::exit(1);
 }
@@ -102,11 +121,12 @@ void test_and_bench_nvfp4(MetalDevice& dev, MetalStream& stream) {
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
     std::uniform_int_distribution<int> ub(0, 255);
-    std::uniform_int_distribution<int> us(16, 96);  // modest UE4M3 scales
+    std::uniform_int_distribution<int> us(0, 255);  // full UE4M3 range incl. 0x00, 0x7F, 0x80, 0xFF
 
     for (uint32_t c = 0; c < cols; ++c) x[c] = uf(rng);
     for (size_t i = 0; i < size_t(rows) * n_blocks; ++i) {
-        for (int s = 0; s < 4; ++s) W[i].d[s] = uint8_t(us(rng));
+        // Guarantee all 256 UE4M3 scale bytes (including 0x00, 0x7F, 0x80, 0xFF) are exercised
+        for (int s = 0; s < 4; ++s) W[i].d[s] = (i < 64) ? uint8_t((i * 4 + s) & 0xFF) : uint8_t(us(rng));
         for (int j = 0; j < 32; ++j) W[i].qs[j] = uint8_t(ub(rng));
     }
 
@@ -503,39 +523,57 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         check_err("gemv_fp8_row_f32", y, ref.data(), rows);
     }
 
-    // 2. Partial NeoX RoPE parity with nonzero positions (matches native_rope.cu)
+    // 2. Table-driven Partial NeoX RoPE parity up to pos=131071 (128K context, FP64 host table)
     {
         struct RopeParams { uint32_t n_tokens, n_heads, head_dim, rope_dim; float theta; };
-        const uint32_t T = 4, H = 16, D = 256, R = 64;
-        const float theta = 1000000.0f;
-        auto qk_buf = dev.alloc(size_t(T) * H * D * sizeof(float));
+        const uint32_t T = 4, H = 16, D = 256, R = 64, half_rot = R / 2;
+        const uint32_t max_pos = 131072;
+        const double theta = 1000000.0;
+        auto qk_buf  = dev.alloc(size_t(T) * H * D * sizeof(float));
         auto pos_buf = dev.alloc(size_t(T) * sizeof(int32_t));
-        auto* qk = static_cast<float*>(qk_buf.host_ptr());
-        auto* pos = static_cast<int32_t*>(pos_buf.host_ptr());
+        auto cos_buf = dev.alloc(size_t(max_pos) * half_rot * sizeof(float));
+        auto sin_buf = dev.alloc(size_t(max_pos) * half_rot * sizeof(float));
+        auto* qk   = static_cast<float*>(qk_buf.host_ptr());
+        auto* pos  = static_cast<int32_t*>(pos_buf.host_ptr());
+        auto* ctab = static_cast<float*>(cos_buf.host_ptr());
+        auto* stab = static_cast<float*>(sin_buf.host_ptr());
         std::mt19937 rng(49);
         std::uniform_real_distribution<float> uf(-2.0f, 2.0f);
         for (size_t i = 0; i < size_t(T) * H * D; ++i) qk[i] = uf(rng);
-        pos[0] = 0; pos[1] = 17; pos[2] = 513; pos[3] = 4099;
+        pos[0] = 0; pos[1] = 17; pos[2] = 65535; pos[3] = 131071;
+
+        // Populate FP64 cos/sin table at tested positions (matches upstream qwen4exp/kernels/rope.cu)
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t p = uint32_t(pos[t]);
+            for (uint32_t pair = 0; pair < half_rot; ++pair) {
+                const double angle = double(p) * std::pow(theta, -double(2u * pair) / double(R));
+                ctab[size_t(p) * half_rot + pair] = float(std::cos(angle));
+                stab[size_t(p) * half_rot + pair] = float(std::sin(angle));
+            }
+        }
 
         std::vector<float> ref(qk, qk + size_t(T) * H * D);
         for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t p = uint32_t(pos[t]);
             for (uint32_t h = 0; h < H; ++h) {
                 const size_t base = (size_t(t) * H + h) * D;
-                for (uint32_t pair = 0; pair < R / 2; ++pair) {
-                    const float angle = float(pos[t]) * std::pow(theta, -float(2u * pair) / float(R));
-                    const float c = std::cos(angle), s = std::sin(angle);
-                    const float a = ref[base + pair], b = ref[base + pair + R / 2];
-                    ref[base + pair] = a * c - b * s;
-                    ref[base + pair + R / 2] = a * s + b * c;
+                for (uint32_t pair = 0; pair < half_rot; ++pair) {
+                    const float c = ctab[size_t(p) * half_rot + pair];
+                    const float s = stab[size_t(p) * half_rot + pair];
+                    const float a = ref[base + pair], b = ref[base + pair + half_rot];
+                    ref[base + pair]            = a * c - b * s;
+                    ref[base + pair + half_rot] = a * s + b * c;
                 }
             }
         }
-        auto pso = dev.get_pipeline("rope_partial_f32");
-        RopeParams rp{T, H, D, R, theta};
+        auto pso = dev.get_pipeline("rope_partial_tab_f32");
+        RopeParams rp{T, H, D, R, float(theta)};
         stream.begin();
-        stream.dispatch(pso, {1, H, T}, {R / 2, 1, 1}, {{&qk_buf, 0, 0}, {&pos_buf, 0, 1}}, {{&rp, sizeof(rp), 2}});
+        stream.dispatch(pso, {1, H, T}, {half_rot, 1, 1},
+                        {{&qk_buf, 0, 0}, {&pos_buf, 0, 1}, {&cos_buf, 0, 2}, {&sin_buf, 0, 3}},
+                        {{&rp, sizeof(rp), 4}});
         stream.commit_and_wait();
-        check_err("rope_partial_f32(NeoX)", qk, ref.data(), size_t(T) * H * D, 2e-4f);
+        check_err("rope_partial_tab(128K)", qk, ref.data(), size_t(T) * H * D, 1e-6f);
     }
 
     // 3. GDN single-token decode recurrence parity (Qwen4 kA3b geometry: h_k=16, h_v=32, S=128)
@@ -559,7 +597,7 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         auto* yo = static_cast<float*>(y_buf.host_ptr());
 
         std::mt19937 rng(50);
-        std::uniform_real_distribution<float> uf(-0.5f, 0.5f);
+        std::uniform_real_distribution<float> uf(-0.02f, 0.02f);  // small activations where 1/sqrt(S) vs eps matters
         for (size_t i = 0; i < size_t(S) * h_v * S; ++i) st[i] = uf(rng);
         for (uint32_t i = 0; i < C; ++i) hi[i] = uf(rng);
         for (uint32_t i = 0; i < h_v; ++i) { dc[i] = 0.9f; bt[i] = 0.1f; }
@@ -592,7 +630,7 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
                     st_ref[r * rstride + h * S + j] = sn;
                     oj += double(sn) * double(qn[r]);
                 }
-                ov[j] = float(oj);
+                ov[j] = float(oj / std::sqrt(double(S)));  // matches upstream fused_gdn.cu:59 1/sqrt(S) scale
             }
             double o2 = 0.0;
             for (uint32_t j = 0; j < S; ++j) o2 += double(ov[j]) * double(ov[j]);
@@ -712,6 +750,18 @@ int main(int argc, char** argv) {
                 double(info.max_buffer_bytes) / (1024.0 * 1024.0 * 1024.0));
     dev.load_library(lib_path);
     auto stream = dev.create_stream();
+    // Regression: ensure check_err_soft rejects NaN/Inf outputs
+    {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float ref_v = 1.0f;
+        float ma = 0.0f, mr = 0.0f;
+        bool nf = false;
+        if (check_err_soft(&nan_v, &ref_v, 1, 1e-3f, ma, mr, nf) || !nf) {
+            std::printf("[FAIL  ] check_err_nan_guard failed to reject NaN\n");
+            return 1;
+        }
+        std::printf("[PASS  ] check_err_nan_guard    rejected NaN as expected\n");
+    }
 
     test_and_bench_nvfp4(dev, stream);
     test_and_bench_iq4_nl(dev, stream);

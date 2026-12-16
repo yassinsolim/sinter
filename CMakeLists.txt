@@ -34,6 +34,8 @@ if(BASALT_BACKEND STREQUAL "METAL")
   sinter_add_metallib(sinter_metallib
     OUTPUT_NAME sinter.metallib
     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels
+    HEADERS
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/common.metal
     SOURCES
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemv_quant.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemm_nax.metal
@@ -41,7 +43,6 @@ if(BASALT_BACKEND STREQUAL "METAL")
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gdn.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qsa.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/moe_qwen4.metal)
-
   add_library(sinter_metal STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/metal_runtime.mm)
   target_include_directories(sinter_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(sinter_metal PRIVATE -fobjc-arc)

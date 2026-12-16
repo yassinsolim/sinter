@@ -97,3 +97,30 @@ kernel void rope_partial_f32(
     qk[base + pair]            = a * c - b * s;
     qk[base + pair + half_rot] = a * s + b * c;
 }
+
+// Table-driven Partial NeoX RoPE using host-built FP64 cos/sin tables [max_pos, rope_dim/2]
+// for exact long-context (128K+) precision matching upstream qwen4exp/kernels/rope.cu.
+kernel void rope_partial_tab_f32(
+    device float*          qk      [[buffer(0)]],
+    device const int32_t*  pos     [[buffer(1)]],
+    device const float*    cos_tab [[buffer(2)]],
+    device const float*    sin_tab [[buffer(3)]],
+    constant RopeParams&   p       [[buffer(4)]],
+    uint3 gid                      [[thread_position_in_grid]])
+{
+    const uint pair = gid.x;
+    const uint head = gid.y;
+    const uint tok  = gid.z;
+    const uint half_rot = p.rope_dim >> 1;
+    if (pair >= half_rot || head >= p.n_heads || tok >= p.n_tokens) return;
+
+    const ulong tab_idx = ulong(pos[tok]) * ulong(half_rot) + ulong(pair);
+    const float c = cos_tab[tab_idx];
+    const float s = sin_tab[tab_idx];
+
+    const ulong base = (ulong(tok) * ulong(p.n_heads) + ulong(head)) * ulong(p.head_dim);
+    const float a = qk[base + pair];
+    const float b = qk[base + pair + half_rot];
+    qk[base + pair]            = a * c - b * s;
+    qk[base + pair + half_rot] = a * s + b * c;
+}

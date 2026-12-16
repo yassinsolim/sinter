@@ -185,25 +185,25 @@ kernel void gemm_nax_nvfp4_nt(
                 const ushort4 q = *(device const ushort4*)(blk.qs + sb * 8u);
                 threadgroup half* dst = B_tile + row_local * 64u + sb * 16u;
 
-                dst[ 0] = half(kE2M1Lut[(q.x >>  0) & 0xFu] * sc);
-                dst[ 8] = half(kE2M1Lut[(q.x >>  4) & 0xFu] * sc);
-                dst[ 1] = half(kE2M1Lut[(q.x >>  8) & 0xFu] * sc);
-                dst[ 9] = half(kE2M1Lut[(q.x >> 12) & 0xFu] * sc);
+                dst[ 0] = half(decode_e2m1((q.x >>  0) & 0xFu) * sc);
+                dst[ 8] = half(decode_e2m1((q.x >>  4) & 0xFu) * sc);
+                dst[ 1] = half(decode_e2m1((q.x >>  8) & 0xFu) * sc);
+                dst[ 9] = half(decode_e2m1((q.x >> 12) & 0xFu) * sc);
 
-                dst[ 2] = half(kE2M1Lut[(q.y >>  0) & 0xFu] * sc);
-                dst[10] = half(kE2M1Lut[(q.y >>  4) & 0xFu] * sc);
-                dst[ 3] = half(kE2M1Lut[(q.y >>  8) & 0xFu] * sc);
-                dst[11] = half(kE2M1Lut[(q.y >> 12) & 0xFu] * sc);
+                dst[ 2] = half(decode_e2m1((q.y >>  0) & 0xFu) * sc);
+                dst[10] = half(decode_e2m1((q.y >>  4) & 0xFu) * sc);
+                dst[ 3] = half(decode_e2m1((q.y >>  8) & 0xFu) * sc);
+                dst[11] = half(decode_e2m1((q.y >> 12) & 0xFu) * sc);
 
-                dst[ 4] = half(kE2M1Lut[(q.z >>  0) & 0xFu] * sc);
-                dst[12] = half(kE2M1Lut[(q.z >>  4) & 0xFu] * sc);
-                dst[ 5] = half(kE2M1Lut[(q.z >>  8) & 0xFu] * sc);
-                dst[13] = half(kE2M1Lut[(q.z >> 12) & 0xFu] * sc);
+                dst[ 4] = half(decode_e2m1((q.z >>  0) & 0xFu) * sc);
+                dst[12] = half(decode_e2m1((q.z >>  4) & 0xFu) * sc);
+                dst[ 5] = half(decode_e2m1((q.z >>  8) & 0xFu) * sc);
+                dst[13] = half(decode_e2m1((q.z >> 12) & 0xFu) * sc);
 
-                dst[ 6] = half(kE2M1Lut[(q.w >>  0) & 0xFu] * sc);
-                dst[14] = half(kE2M1Lut[(q.w >>  4) & 0xFu] * sc);
-                dst[ 7] = half(kE2M1Lut[(q.w >>  8) & 0xFu] * sc);
-                dst[15] = half(kE2M1Lut[(q.w >> 12) & 0xFu] * sc);
+                dst[ 6] = half(decode_e2m1((q.w >>  0) & 0xFu) * sc);
+                dst[14] = half(decode_e2m1((q.w >>  4) & 0xFu) * sc);
+                dst[ 7] = half(decode_e2m1((q.w >>  8) & 0xFu) * sc);
+                dst[15] = half(decode_e2m1((q.w >> 12) & 0xFu) * sc);
             }
         } else {
             threadgroup half* dst = B_tile + row_local * 64u + sb_pair * 16u;

@@ -20,6 +20,7 @@ kernel void moe_router_topk_f32(
 {
     threadgroup float probs[256];
     threadgroup float sg_buf[8];
+    threadgroup float scalars[2];  // [0]=gmax, [1]=inv_sum (distinct from sg_buf to avoid reuse race)
 
     const float v = (tid < p.n_experts) ? logits[tid] : -INFINITY;
     const uint sgid = tid >> 5;
@@ -32,12 +33,12 @@ kernel void moe_router_topk_f32(
     if (tid == 0u) {
         float gmax = sg_buf[0];
         for (uint s = 1u; s < 8u; ++s) gmax = max(gmax, sg_buf[s]);
-        sg_buf[0] = gmax;
+        scalars[0] = gmax;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float gmax = sg_buf[0];
+    const float gmax = scalars[0];
 
-    // 2. Exp + sum
+    // 2. Exp + sum (sg_buf is safe to reuse after scalars[0] barrier)
     const float ex = (tid < p.n_experts) ? exp(v - gmax) : 0.0f;
     float s = simd_sum(ex);
     if (lane == 0u) sg_buf[sgid] = s;
@@ -45,12 +46,11 @@ kernel void moe_router_topk_f32(
     if (tid == 0u) {
         float gsum = 0.0f;
         for (uint i = 0u; i < 8u; ++i) gsum += sg_buf[i];
-        sg_buf[0] = 1.0f / max(gsum, 1e-20f);
+        scalars[1] = 1.0f / max(gsum, 1e-20f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    probs[tid] = ex * sg_buf[0];
+    probs[tid] = ex * scalars[1];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
     // 3. Deterministic top-k selection on thread 0 (k=8 over 256 is ~2000 comparisons, <2 us)
     if (tid == 0u) {
         float w_sum = 0.0f;

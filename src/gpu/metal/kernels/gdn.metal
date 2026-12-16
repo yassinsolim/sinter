@@ -115,9 +115,9 @@ kernel void gdn_recurrence_decode_f32(
         const float s_val = col_ptr[ulong(r) * row_stride] * g;
         v_hat = fma(s_val, k_sh[r], v_hat);
     }
-
     // Pass 2: delta update S[r, h, tid] = g * S[r, h, tid] + (b * (v_j - v_hat)) * k[r]
-    //         and accumulate output o[tid] = sum_r S_new[r, h, tid] * q[r]
+    //         and accumulate output o[tid] = (sum_r S_new[r, h, tid] * q[r]) * rsqrt(S)
+    //         (matches upstream fused_gdn.cu:59 / verify_kernels_gdn.cuh:612).
     const float delta_j = b * (v_j - v_hat);
     float o_j = 0.0f;
     for (uint r = 0u; r < 128u; ++r) {
@@ -126,8 +126,9 @@ kernel void gdn_recurrence_decode_f32(
         col_ptr[idx] = s_new;
         o_j = fma(s_new, q_sh[r], o_j);
     }
+    o_j *= rsqrt(128.0f);
 
-    // Gated RMSNorm over o[0..127]
+    // Gated RMSNorm over scaled o[0..127]
     float o2 = simd_sum(o_j * o_j);
     if (lane == 0u) sg_reduce[sgid] = o2;
     threadgroup_barrier(mem_flags::mem_threadgroup);
