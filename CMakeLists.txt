@@ -39,6 +39,7 @@ if(BASALT_BACKEND STREQUAL "METAL")
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemm_nax.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/norm_rope.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gdn.metal
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qsa.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/moe_qwen4.metal)
 
   add_library(sinter_metal STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/metal_runtime.mm)
@@ -46,6 +47,9 @@ if(BASALT_BACKEND STREQUAL "METAL")
   target_compile_options(sinter_metal PRIVATE -fobjc-arc)
   target_link_libraries(sinter_metal PUBLIC warnings "-framework Metal" "-framework Foundation")
   add_dependencies(sinter_metal sinter_metallib)
+
+  add_executable(sinter-inspect ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_pack_inspect.cpp)
+  target_link_libraries(sinter-inspect PRIVATE sinter_metal model_file platform)
 
   if(BUILD_TESTING)
     get_target_property(_sinter_ml_path sinter_metallib SINTER_METALLIB_PATH)

@@ -640,6 +640,62 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         std::printf("[%-6s] %-22s top0=%d w0=%.4f sum=%.6f\n", ok ? "PASS" : "FAIL", "moe_router_topk_f32", ids[0], w[0], wsum);
         if (!ok) std::exit(1);
     }
+
+    // 5. QSA GQA decode attention + sigmoid gate parity (16 Q heads, 2 KV heads, D=256, seq=128)
+    {
+        struct QsaDecodeParams { uint32_t n_q_heads, n_kv_heads, head_dim, seq_len; float scale; };
+        const uint32_t nq = 16, nkv = 2, D = 256, seq = 128;
+        const float scale = 1.0f / std::sqrt(float(D));
+        auto q_buf = dev.alloc(size_t(nq) * D * sizeof(float));
+        auto k_buf = dev.alloc(size_t(seq) * nkv * D * sizeof(uint16_t));
+        auto v_buf = dev.alloc(size_t(seq) * nkv * D * sizeof(uint16_t));
+        auto g_buf = dev.alloc(size_t(nq) * D * sizeof(float));
+        auto o_buf = dev.alloc(size_t(nq) * D * sizeof(float));
+
+        auto* Q = static_cast<float*>(q_buf.host_ptr());
+        auto* K = static_cast<uint16_t*>(k_buf.host_ptr());
+        auto* V = static_cast<uint16_t*>(v_buf.host_ptr());
+        auto* G = static_cast<float*>(g_buf.host_ptr());
+        auto* O = static_cast<float*>(o_buf.host_ptr());
+
+        std::mt19937 rng(52);
+        std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+        for (size_t i = 0; i < size_t(nq) * D; ++i) { Q[i] = uf(rng); G[i] = uf(rng); }
+        for (size_t i = 0; i < size_t(seq) * nkv * D; ++i) { K[i] = f32_to_fp16(uf(rng)); V[i] = f32_to_fp16(uf(rng)); }
+
+        std::vector<float> ref(nq * D, 0.0f);
+        for (uint32_t h = 0; h < nq; ++h) {
+            const uint32_t kvh = h / (nq / nkv);
+            std::vector<double> scores(seq);
+            double smax = -1e30;
+            for (uint32_t t = 0; t < seq; ++t) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d)
+                    dot += double(Q[h * D + d]) * double(fp16_to_f32(K[(t * nkv + kvh) * D + d]));
+                scores[t] = dot * scale;
+                smax = std::max(smax, scores[t]);
+            }
+            double lsum = 0.0;
+            for (uint32_t t = 0; t < seq; ++t) { scores[t] = std::exp(scores[t] - smax); lsum += scores[t]; }
+            for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (uint32_t t = 0; t < seq; ++t)
+                    acc += scores[t] * double(fp16_to_f32(V[(t * nkv + kvh) * D + d]));
+                const double sig = 1.0 / (1.0 + std::exp(-double(G[h * D + d])));
+                ref[h * D + d] = float((acc / lsum) * sig);
+            }
+        }
+
+        auto pso = dev.get_pipeline("qsa_decode_attn_f16kv");
+        QsaDecodeParams qp{nq, nkv, D, seq, scale};
+        stream.begin();
+        stream.dispatch(pso, {nq, 1, 1}, {D, 1, 1},
+                        {{&q_buf, 0, 0}, {&k_buf, 0, 1}, {&v_buf, 0, 2}, {&g_buf, 0, 3}, {&o_buf, 0, 4}},
+                        {{&qp, sizeof(qp), 5}});
+        const double ms = stream.commit_and_wait();
+        check_err("qsa_decode_attn_f16kv", O, ref.data(), size_t(nq) * D, 1e-3f);
+        std::printf("[BENCH ] qsa_decode_attn [seq=128]   %.3f ms/layer\n", ms);
+    }
 }
 
 void run_all_qwen4(MetalDevice& dev, MetalStream& stream) { test_qwen4_ops(dev, stream); }
