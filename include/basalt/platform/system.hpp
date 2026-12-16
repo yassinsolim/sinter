@@ -99,11 +99,12 @@ std::string cgroup_root();
 
 /// This process's own memory use, for the stall report. Every field is 0 where the OS gives no reading.
 struct ProcessMemory {
-    unsigned long long faults = 0;       ///< page faults (hard ones on Linux, all of them on Windows)
+    unsigned long long faults = 0;       ///< page faults (hard ones on Linux and macOS, all of them on Windows)
     unsigned long long rss_mib = 0;      ///< resident set
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
-    unsigned long long commit_mib = 0;   ///< what is swapped out
-    unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
+    unsigned long long commit_mib = 0;   ///< what is swapped out (compressed, on macOS)
+    unsigned long long footprint_mib = 0; ///< private commit (Windows), physical footprint (macOS) or resident set
+                                          ///< (Linux), for tracking own growth
 };
 ProcessMemory process_memory();
 

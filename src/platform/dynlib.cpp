@@ -11,7 +11,9 @@
 #include "basalt/platform/win.hpp"
 #else
 #include <dlfcn.h>
+#if !defined(__APPLE__)
 #include <link.h>
+#endif
 #endif
 
 namespace basalt::platform {
@@ -140,12 +142,22 @@ DynLib DynLib::open_app(const std::string& file, const std::string& prefer_dir) 
 
 std::string DynLib::open_error() { return t_open_error; }
 
-std::string DynLib::versioned_name(const char* name, int major) { return "lib" + std::string(name) + ".so." + std::to_string(major); }
+std::string DynLib::versioned_name(const char* name, int major) {
+#if defined(__APPLE__)
+    return "lib" + std::string(name) + "." + std::to_string(major) + ".dylib";
+#else
+    return "lib" + std::string(name) + ".so." + std::to_string(major);
+#endif
+}
 
 std::string DynLib::path() const {
+#if defined(__APPLE__)
+    return std::string();
+#else
     struct link_map* lm = nullptr;
     if (h_ == nullptr || dlinfo(h_, RTLD_DI_LINKMAP, &lm) != 0 || lm == nullptr || lm->l_name == nullptr) return std::string();
     return lm->l_name;
+#endif
 }
 
 void* DynLib::address(const char* name) const { return h_ == nullptr ? nullptr : dlsym(h_, name); }

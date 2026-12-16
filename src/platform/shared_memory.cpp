@@ -183,7 +183,12 @@ std::unique_ptr<SharedMemoryRegion> SharedMemoryRegion::open_or_attach(const std
     reg->is_owner_ = !existed;
     return reg;
 #else
+#if defined(SOCK_CLOEXEC)
     int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock >= 0) fcntl(sock, F_SETFD, FD_CLOEXEC);
+#endif
     if (sock < 0) return nullptr;
     sockaddr_un addr{};
     const socklen_t alen = make_abstract_addr(key, addr);

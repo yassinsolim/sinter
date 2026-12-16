@@ -32,6 +32,23 @@ uint64_t os_available_memory() {
 }
 uint64_t os_pinnable_memory() { return os_available_memory(); }
 }  // namespace
+#elif defined(__APPLE__)
+namespace {
+uint64_t os_available_memory() {
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) return 0;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) !=
+        KERN_SUCCESS) {
+        return 0;
+    }
+    const uint64_t avail_pages = (uint64_t) vm.free_count + (uint64_t) vm.inactive_count +
+                                 (uint64_t) vm.purgeable_count;
+    return avail_pages * (uint64_t) page_size;
+}
+uint64_t os_pinnable_memory() { return os_available_memory(); }
+}  // namespace
 #else
 namespace {
 // One "<key>: <n> kB" line of /proc/meminfo in bytes (0 when absent).
@@ -433,7 +450,7 @@ MemoryStalls parse_memory_stalls(const std::string& text) {
 }
 
 MemoryStalls memory_stalls() {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     return {};
 #else
     std::ifstream in("/proc/pressure/memory");

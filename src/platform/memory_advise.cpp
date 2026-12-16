@@ -87,8 +87,16 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) 
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || !read_ahead_enabled()) return;
+#if defined(__APPLE__)
+    // F_RDADVISE takes an int count, so a long range is asked for in steps, as on Linux
+    for (uint64_t at = 0; at < bytes; at += kAdviseStep) {
+        struct radvisory ra{(off_t) (offset + at), (int) std::min(kAdviseStep, bytes - at)};
+        (void) fcntl(fd, F_RDADVISE, &ra);
+    }
+#else
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
         (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
+#endif
 }
 #endif
 
@@ -299,6 +307,7 @@ const ThpPolicy& memory_detail::thp_policy() {
     return policy;
 }
 
+#if !defined(__APPLE__)
 namespace {
 void read_self_statm(uint64_t page_size, uint64_t& rss_bytes, uint64_t& vsize_bytes) {
     rss_bytes = 0;
@@ -322,9 +331,15 @@ uint64_t read_buddyinfo_ready_huge(uint64_t page_size, uint64_t huge_size) {
 std::mutex g_thp_budget_mu;
 ThpBudgetTracker g_thp_budget;
 }  // namespace
+#endif
 
 ThpAdviceResult memory_detail::apply_thp_advice(void* p, uint64_t bytes) {
     ThpAdviceResult r;
+#if defined(__APPLE__)
+    (void) p;
+    (void) bytes;
+    return r;
+#else
     const ThpPolicy& thp = thp_policy();
     const uint64_t huge = thp.huge_size;
     if (p == nullptr || bytes < huge) return r;
@@ -337,7 +352,6 @@ ThpAdviceResult memory_detail::apply_thp_advice(void* p, uint64_t bytes) {
         }
         return r;
     }
-
     const long ps = sysconf(_SC_PAGE_SIZE);
     const uint64_t page = ps > 0 ? (uint64_t) ps : 4096;
     HostMemory hm;
@@ -372,6 +386,7 @@ ThpAdviceResult memory_detail::apply_thp_advice(void* p, uint64_t bytes) {
         (void) madvise((uint8_t*) p + r.granted, (size_t) (bytes - r.granted), MADV_NOHUGEPAGE);
     }
     return r;
+#endif
 }
 #endif
 
@@ -384,7 +399,7 @@ bool hugepage_hint_withheld() {
 }
 
 Collapse collapse_hugepages(void* p, uint64_t bytes) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     (void) p;
     (void) bytes;
     return Collapse::Unavailable;
@@ -415,7 +430,7 @@ void advise_hugepages(void* p, uint64_t bytes) {
 }
 
 void advise_no_hugepages(void* p, uint64_t bytes) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     (void) p;
     (void) bytes;
 #else

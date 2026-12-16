@@ -424,6 +424,14 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     close();
     if (!valid_workers(workers, err)) return false;
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
+#if defined(__APPLE__)
+    impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (impl_->fd >= 0) {
+        impl_->no_buffering = (::fcntl(impl_->fd, F_NOCACHE, 1) == 0);
+    } else {
+        impl_->no_buffering = false;
+    }
+#else
     impl_->no_buffering = true;
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (impl_->fd < 0 && errno == EINVAL) {
@@ -432,6 +440,7 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
         impl_->no_buffering = false;
         impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     }
+#endif
     if (impl_->fd < 0) {
         impl_->no_buffering = false;
         err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";

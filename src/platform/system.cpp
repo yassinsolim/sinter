@@ -22,7 +22,13 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <sys/sysctl.h>
+#else
 #include <sys/sysmacros.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 extern "C" { extern char** environ; }
@@ -91,7 +97,13 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
     return out;
 #else
     int pfd[2] = {-1, -1};
+#if defined(__APPLE__)
+    if (pipe(pfd) != 0) return std::nullopt;
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#else
     if (pipe2(pfd, O_CLOEXEC) != 0) return std::nullopt;
+#endif
     const int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (devnull < 0) {
         close(pfd[0]);
@@ -266,11 +278,15 @@ ThreadWaits threads_in_disk_wait() {
 int64_t process_id() { return (int64_t) getpid(); }
 
 std::string host_os_name() {
+#if defined(__APPLE__)
+    return "macOS";
+#else
     std::ifstream in("/proc/sys/kernel/osrelease");
     std::string rel;
     std::getline(in, rel);
     for (char& c : rel) c = (char) std::tolower((unsigned char) c);
     return rel.find("microsoft") != std::string::npos || rel.find("wsl") != std::string::npos ? "WSL2" : "Linux";
+#endif
 }
 
 std::string python_interpreter(const std::string& root) {
@@ -279,7 +295,9 @@ std::string python_interpreter(const std::string& root) {
 }
 
 void prefer_oom_victim() {
+#if !defined(__APPLE__)   // macOS gives a program no knob for which process memory pressure ends first
     if (std::FILE* f = std::fopen("/proc/self/oom_score_adj", "w")) { std::fputs("1000", f); std::fclose(f); }
+#endif
 }
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
@@ -298,12 +316,42 @@ bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 
 void set_stdio_binary() {}
 
+#if defined(__APPLE__)
+// No /proc and no cgroups here: the memory readings come from Mach (memory_available.cpp), as on Windows.
+std::string meminfo_path() { return std::string(); }
+std::string self_cgroup_path() { return std::string(); }
+std::string cgroup_root() { return std::string(); }
+#else
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
+#endif
 
 ProcessMemory process_memory() {
     ProcessMemory m;
+#if defined(__APPLE__)
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS) {
+        m.rss_mib = (uint64_t) vm.resident_size >> 20;
+        m.footprint_mib = (uint64_t) vm.phys_footprint >> 20;
+        m.commit_mib = (uint64_t) vm.compressed >> 20;
+    }
+    task_events_info_data_t ev{};
+    mach_msg_type_number_t ecount = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, reinterpret_cast<task_info_t>(&ev), &ecount) == KERN_SUCCESS)
+        m.faults = (unsigned long long) ev.pageins;   // the faults that read from the disk, as Linux's majflt
+    vm_statistics64_data_t hvm{};
+    mach_msg_type_number_t hcount = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&hvm), &hcount) ==
+            KERN_SUCCESS) {
+        const uint64_t avail_pages = (uint64_t) hvm.free_count + (uint64_t) hvm.inactive_count +
+                                     (uint64_t) hvm.purgeable_count;
+        m.avail_mib = (avail_pages * (uint64_t) page_size) >> 20;
+    }
+#else
     if (std::FILE* f = std::fopen("/proc/self/stat", "r")) {
         char buf[4096];
         const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
@@ -328,10 +376,16 @@ ProcessMemory process_memory() {
     m.footprint_mib = m.rss_mib;
     m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
+#endif
     return m;
 }
 
 int disk_rotational(const std::string& path, std::string& dev) {
+#if defined(__APPLE__)
+    (void) path;
+    (void) dev;
+    return -1;   // IOKit names the medium here, which this library does not link; unknown means the caller does not warn
+#else
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return -1;
     char sys[64];
@@ -347,10 +401,12 @@ int disk_rotational(const std::string& path, std::string& dev) {
         }
     }
     return -1;
+#endif
 }
 
 ThreadWaits threads_in_disk_wait() {
     ThreadWaits w;
+#if !defined(__APPLE__)
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
         ++w.threads;
@@ -365,6 +421,7 @@ ThreadWaits threads_in_disk_wait() {
         std::getline(wc, name);
         ++w.where[name.empty() || name == "0" ? "?" : name];
     }
+#endif
     return w;
 }
 

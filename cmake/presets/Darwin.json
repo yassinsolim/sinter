@@ -1,0 +1,32 @@
+{
+  "version": 9,
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (Apple Silicon Metal 4 / Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BASALT_BACKEND": "METAL",
+        "BASALT_MODELS": "qwen4exp"
+      }
+    },
+    {
+      "name": "metal-tests",
+      "displayName": "Metal Kernel Tests & Benchmarks (Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-metal",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BASALT_BACKEND": "METAL",
+        "BUILD_TESTING": "ON",
+        "BASALT_MODELS": "qwen4exp"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "metal-tests", "configurePreset": "metal-tests" }
+  ]
+}

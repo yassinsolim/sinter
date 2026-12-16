@@ -1,5 +1,59 @@
-# basalt: a local inference engine for one NVIDIA GPU.
+# sinter: a local inference engine for Apple Silicon (Metal 4 / M5 NAX) & NVIDIA GPUs (ported from Basalt).
 cmake_minimum_required(VERSION 3.24)
+
+if(APPLE)
+  set(_sinter_default_backend "METAL")
+else()
+  set(_sinter_default_backend "CUDA")
+endif()
+set(BASALT_BACKEND "${_sinter_default_backend}" CACHE STRING "GPU backend: METAL (macOS Apple Silicon) or CUDA")
+string(TOUPPER "${BASALT_BACKEND}" BASALT_BACKEND)
+
+if(BASALT_BACKEND STREQUAL "METAL")
+  list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+  project(sinter VERSION 0.8.0 LANGUAGES C CXX OBJCXX)
+  list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+  if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
+    unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
+  endif()
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  option(BUILD_TESTING "Build the tests and parity programs" ON)
+  option(WERROR "Treat compiler warnings as errors" OFF)
+  if(BUILD_TESTING)
+    enable_testing()
+  endif()
+  file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
+       CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/metal.cmake)
+
+  sinter_add_metallib(sinter_metallib
+    OUTPUT_NAME sinter.metallib
+    INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels
+    SOURCES
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemv_quant.metal
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemm_nax.metal
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/norm_rope.metal)
+
+  add_library(sinter_metal STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/metal_runtime.mm)
+  target_include_directories(sinter_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(sinter_metal PRIVATE -fobjc-arc)
+  target_link_libraries(sinter_metal PUBLIC warnings "-framework Metal" "-framework Foundation")
+  add_dependencies(sinter_metal sinter_metallib)
+
+  if(BUILD_TESTING)
+    get_target_property(_sinter_ml_path sinter_metallib SINTER_METALLIB_PATH)
+    add_executable(test_metal_kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_kernels.cpp)
+    target_link_libraries(test_metal_kernels PRIVATE sinter_metal platform)
+    add_test(NAME metal_kernels COMMAND test_metal_kernels "${_sinter_ml_path}")
+  endif()
+  return()
+endif()
+
 # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
 # project(): cmake/target_arch.cmake sets it there when the caller named none.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -17,7 +71,6 @@ if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
 endif()
 basalt_check_host_compiler()
 include(cmake/target_arch.cmake)
-# The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
      CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)

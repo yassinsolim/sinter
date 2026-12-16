@@ -21,9 +21,15 @@
 #include <mutex>
 #include <unordered_set>
 #else
-#include <fcntl.h>    // O_RDONLY, posix_fadvise
+#include <fcntl.h>    // O_RDONLY, posix_fadvise / F_NOCACHE
 #include <sys/stat.h>  // ::stat
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
+#if defined(__APPLE__)
+#include <climits>
+#include <cstdlib>
+#include <mach-o/dyld.h>
+#include <sys/param.h>
+#endif
 #endif
 
 namespace basalt::platform {
@@ -345,11 +351,22 @@ bool path_executable(const std::string& path) {
 }
 
 std::string module_path() {
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz == 0) return std::string();
+    std::string raw(sz, '\0');
+    if (_NSGetExecutablePath(raw.data(), &sz) != 0) return std::string();
+    char resolved[PATH_MAX];
+    if (::realpath(raw.c_str(), resolved) != nullptr) return std::string(resolved);
+    return std::string(raw.c_str());
+#else
     char exe[4096];
     const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0) return std::string();
     exe[n] = 0;
     return std::string(exe);
+#endif
 }
 
 std::string temp_dir() {
@@ -376,23 +393,43 @@ int file_fd(std::FILE* f) {
 }
 
 void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
+#if defined(__APPLE__)
+    (void) fd;
+    (void) off;
+    (void) bytes;
+#else
     // A hint, and its own failure is not the caller's problem: the pages it declines to release are reclaimed
     // under pressure. A `bytes` of 0 is the rest of the file, spelled the same way here.
     (void) posix_fadvise(fd, (off_t) off, (off_t) bytes, POSIX_FADV_DONTNEED);
+#endif
 }
 
 int open_unbuffered(int fd) {
     if (fd < 0) return -1;
+#if defined(__APPLE__)
+    char path[MAXPATHLEN];
+    if (::fcntl(fd, F_GETPATH, path) != 0) return -1;
+    const int nfd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (nfd >= 0) (void) ::fcntl(nfd, F_NOCACHE, 1);
+    return nfd;
+#else
     // The descriptor's own path, reopened: /proc/self/fd names the file a descriptor stands for, so this is a second
     // handle on it with the unbuffered flag, and the first keeps its mapping and its cached reads.
     const std::string self = "/proc/self/fd/" + std::to_string(fd);
     return ::open(self.c_str(), O_RDONLY | O_DIRECT);
+#endif
 }
 
 int open_unbuffered(const std::string& path) {
+#if defined(__APPLE__)
+    const int nfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (nfd >= 0) (void) ::fcntl(nfd, F_NOCACHE, 1);
+    return nfd;
+#else
     // The same flag taken from the path directly. A file system that refuses it answers -1, and the caller reads the
     // bytes cached, which is the copy the flag exists to avoid.
     return ::open(path.c_str(), O_RDONLY | O_DIRECT);
+#endif
 }
 
 int open_write_utf8(const std::string& path) {
@@ -400,8 +437,14 @@ int open_write_utf8(const std::string& path) {
 }
 
 int open_write_unbuffered(const std::string& path) {
+#if defined(__APPLE__)
+    const int nfd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (nfd >= 0) (void) ::fcntl(nfd, F_NOCACHE, 1);
+    return nfd;
+#else
     // A file system that refuses the flag answers -1, and the caller writes through the cache.
     return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+#endif
 }
 
 bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {
@@ -420,7 +463,11 @@ bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {
 }
 
 bool sync_fd(int fd) {
+#if defined(__APPLE__)
+    return ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#else
     return ::fdatasync(fd) == 0;
+#endif
 }
 
 namespace {

@@ -15,6 +15,10 @@
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #else
 #include <pthread.h>
 #include <sched.h>
@@ -295,6 +299,75 @@ int current_cpu() {
     PROCESSOR_NUMBER cpu{};
     GetCurrentProcessorNumberEx(&cpu);
     return cpu.Group * 64 + cpu.Number;
+}
+
+#elif defined(__APPLE__)
+namespace {
+int sysctl_int(const char* name, int fallback = 0) {
+    int val = 0;
+    size_t sz = sizeof val;
+    return sysctlbyname(name, &val, &sz, nullptr, 0) == 0 ? val : fallback;
+}
+std::string sysctl_str(const char* name) {
+    size_t sz = 0;
+    if (sysctlbyname(name, nullptr, &sz, nullptr, 0) != 0 || sz == 0) return std::string();
+    std::string s(sz, '\0');
+    if (sysctlbyname(name, s.data(), &sz, nullptr, 0) != 0) return std::string();
+    while (!s.empty() && s.back() == '\0') s.pop_back();
+    return s;
+}
+}  // namespace
+
+CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
+    CpuTopology topo;
+    // hw.perflevel0 is the fastest class, and Apple silicon numbers its efficiency cluster first (an M5's CPUs 0-5 are
+    // its efficiency cores, 6-9 its performance cores), so the performance cores are the highest numbers. No core has
+    // an SMT sibling. Workers go on the performance cores first, as the Linux hybrid ordering puts them.
+    const int p = sysctl_int("hw.perflevel0.physicalcpu");
+    const int e = sysctl_int("hw.nperflevels", 1) > 1 ? sysctl_int("hw.perflevel1.physicalcpu") : 0;
+    if (p <= 0) {   // no per-class counts: every core is one class
+        const int n = std::max(1, sysctl_int("hw.physicalcpu", (int) std::thread::hardware_concurrency()));
+        topo.p_cores = n;
+        topo.p_threads = std::max(n, sysctl_int("hw.logicalcpu", n));
+        for (int c = 0; c < n; ++c) topo.worker_cores.push_back(c);
+    } else {
+        topo.is_hybrid = e > 0;
+        topo.p_cores = p;
+        topo.p_threads = std::max(p, sysctl_int("hw.perflevel0.logicalcpu", p));
+        topo.e_cores = e;
+        for (int c = 0; c < p; ++c) topo.worker_cores.push_back(e + c);
+        if (affinity != CpuAffinity::PCores)
+            for (int c = 0; c < e; ++c) topo.worker_cores.push_back(c);
+    }
+    if (skip_first && !topo.worker_cores.empty()) {
+        topo.host_core = topo.worker_cores.front();
+        topo.worker_cores.erase(topo.worker_cores.begin());
+    }
+    return topo;
+}
+
+CpuInfo cpu_info() {
+    CpuInfo info;
+    info.name = sysctl_str("machdep.cpu.brand_string");
+    info.physical_cores = sysctl_int("hw.physicalcpu", (int) std::thread::hardware_concurrency());
+    return info;
+}
+
+std::vector<std::vector<int>> cpu_l3_groups() {
+    return {};
+}
+
+bool pin_thread_to_cpus(std::thread&, const std::vector<int>&) {
+    return false;   // Darwin schedules threads via QoS classes rather than hard CPU masks
+}
+
+bool lower_thread_priority() {
+    return pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0;
+}
+
+int current_cpu() {
+    size_t cpu = 0;
+    return pthread_cpu_number_np(&cpu) == 0 ? (int) cpu : -1;
 }
 
 #else
@@ -580,6 +653,17 @@ bool cpu_has_arm_i8mm() {
 #else
     return false;   // an SDK from before the constant: the baseline kernels run
 #endif
+}
+#elif defined(__APPLE__)
+bool cpu_has_arm_dotprod() {
+    int val = 0;
+    size_t sz = sizeof val;
+    return sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &sz, nullptr, 0) == 0 && val != 0;
+}
+bool cpu_has_arm_i8mm() {
+    int val = 0;
+    size_t sz = sizeof val;
+    return sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, nullptr, 0) == 0 && val != 0;
 }
 #else
 bool cpu_has_arm_dotprod() { return (getauxval(AT_HWCAP) & (1ul << 20)) != 0; }    // HWCAP_ASIMDDP
