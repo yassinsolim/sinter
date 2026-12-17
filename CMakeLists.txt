@@ -77,6 +77,12 @@ if(BASALT_BACKEND STREQUAL "METAL")
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
   target_include_directories(sinter-run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
   target_link_libraries(sinter-run PRIVATE sinter_metal model_file tokenizer ple_reader platform Threads::Threads)
+
+  add_executable(sinter-serve
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_serve.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+  target_include_directories(sinter-serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
+  target_link_libraries(sinter-serve PRIVATE sinter_metal model_file tokenizer ple_reader platform Threads::Threads)
   if(BUILD_TESTING)
     get_target_property(_sinter_ml_path sinter_metallib SINTER_METALLIB_PATH)
     add_executable(test_metal_kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_kernels.cpp)
