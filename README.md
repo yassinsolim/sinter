@@ -13,8 +13,8 @@
   - **Expert-grouped 4-slot STQ-Trellis** (`2.75 bpw`) GEMM (`stq_group_slots_f32` + `stq_grouped_{gu,down}_gemm_f32`) for Qwen4-35B-A3B's 512 routed experts (`top_k = 8`, `kMaxPrefillChunk = 128`).
   - **Fused decode epilogue** (`stq_down_post_combine_hc_f32`): combines STQ down post-Hadamard + MoE combine + 4-stream HC residual write into one dispatch per layer (**80 fewer dispatches & barriers/token**, **25.3 tok/s** decode).
   - **Batched Query-Sparse Attention (>2,051 tokens)** (`qsa_block_scores_batch_f32` → `qsa_block_topk_batch_f32` → `qsa_prefill_attn_fp4kv_sel`): exact top-2051 radix selection across all `T` queries in 3 parallel GPU dispatches.
-  - **NVMe Disk-Backed Prefix Cache (`~/.cache/sinter/`)**: automatically persists recurrent GDN/PLE state + QSA NVFP4 KV cache + QSA indexer pooled blocks at the system-prompt boundary, making **brand-new OMP sessions and post-idle-unload restarts restore in ~1–2 seconds** with `0.000000` logit diff vs fresh prefill.
-  - Optional **DFlash2** 5-layer speculative drafter (`SINTER_SPECULATIVE=1`, exact FP32-activation verification matching `step()` bit-for-bit).
+  - **NVMe Disk-Backed Prefix Cache (`~/.cache/sinter/`)**: persists recurrent GDN/PLE state + QSA NVFP4 KV cache + QSA indexer pooled blocks at `4,096`-token milestones and the `<|im_end|>` system-prompt boundary (with strict header/file-size validation). Identical prompts restore cleanly across full `unload()`/`load()` cycles (`max_logit_diff = 0.000000` on `1,685 / 1,707` tokens in CTest); across fresh live OMP sessions after unload, the shared static prefix (`4,096 / 17,509` tokens) is restored from disk before OMP's dynamic per-session context diverges.
+  - Optional **DFlash2** 5-layer speculative drafter (`SINTER_SPECULATIVE=1`, FP32-activation verification matching `step()` greedy tokens identically; `worst_abs_logit_diff = 0.000007` short, `0.000010` >2,051 sparse QSA).
 - **Zero-dependency OpenAI-compatible HTTP server (`sinter-serve`)**:
   - Auto-loads on first request (~2.6 s) and frees all ~12.9 GiB Metal UMA back to **~16 MiB idle RSS** after `--sleep-idle-seconds` (default 300 s) or `POST /models/unload`.
   - Live token-by-token **SSE streaming** (`stream: true`) with `<think>…</think>` → `reasoning_content` splitting, partial-tag-safe `<tool_call>` streaming, and client-disconnect cancellation during prefill.
@@ -33,21 +33,21 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (`12.88 GiB` default, PLE stream
 | **Idle daemon RSS** | **~16 MiB** | After `--sleep-idle-seconds` or `POST /models/unload` |
 | **Active Metal GPU alloc** | **12.88 GiB** (default) / **13.42 GiB** (`SINTER_SPECULATIVE=1`) | DFlash2 weights (524 MiB) only loaded when opt-in; safe on 24 GB MacBook Pro |
 | **Batched Prefill (<=2K, FP16 NAX + Grouped STQ)** | **100.0 tok/s** | 1,953-token prompt, `kMaxPrefillChunk = 128`, zero INT8 activation quant error |
-| **Long-Context Prefill (>2,051 Sparse QSA)** | **89.5 tok/s** | 4,053-token prompt, batched parallel sparse indexer + top-2051 attention |
-| **Warm Multi-Turn / Disk-Cached Prefix** | **<1 s server prefill** | Survives new OMP sessions & 5-min idle unloads (`max_logit_diff = 0.000000`) |
-| **Autoregressive Decode (Fused Epilogue)** | **25.3 tok/s** | Default 1-token path, exact greedy & sampled output |
-| **DFlash2 Speculative Decode** | **15.3 tok/s** (short) / up to **5.50 avg accept** (long ctx) | Opt-in (`SINTER_SPECULATIVE=1`), exact float-activation verification matching `step()` bit-for-bit |
+| **Long-Context Prefill (>2,051 Sparse QSA)** | **89.5 tok/s** (4K) / **82.6 tok/s** (17.5K) | Batched parallel sparse indexer + top-2051 attention (`212.12 s` cold for 17,521-token OMP prompt) |
+| **RAM-Warm Multi-Turn Prefix Cache (same session)** | **0.57 – 1.17 s server prefill** | Live OMP `--continue`: `17,509 / 17,542–17,603` tokens cached (`17.34 s` full tool-calling round trip) |
+| **NVMe Disk Prefix Cache (after full `unload()`)** | **4,096 / 17,509 tok** restored (live OMP) | `163.09 s` server prefill / `174.64 s` wall on a fresh OMP session (dynamic context diverges after ~4.1K); `1,685 / 1,707` tok restored with `max_logit_diff = 0.000000` on identical system prompt |
+| **Autoregressive Decode (Fused Epilogue)** | **25.3 tok/s** (short) / **17.3 – 17.5 tok/s** (17.5K ctx) | Default 1-token path, greedy & sampled output |
+| **DFlash2 Speculative Decode** | **15.3 tok/s** (short) / up to **5.50 avg accept** (long ctx) | Opt-in (`SINTER_SPECULATIVE=1`), greedy token match (`worst_abs_logit_diff <= 1e-5` vs `step()`) |
 | **Direct-SSD PLE Latency** | **~0.25 ms / token** | Overlapped with embedding + Layer 0 on NVMe |
 
 ### Comparison vs `llama.cpp` on the same 24 GB M5 Mac (1,953-token prompt)
 
-| Engine | Model Quant | Active Memory | Cold Prefill | Warm Turn (Prefix Cache) | Decode Speed |
+| Engine | Model Quant | Active Memory | Cold Prefill | Warm Turn (RAM Prefix Cache) | Decode Speed |
 |---|---|---|---|---|---|
-| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.88 GiB** | **100.0 tok/s** (19.5 s) | **<1 s prefill** (+disk cache) | **25.3 tok/s** |
-| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~16.0 GiB + swap | 46.8 tok/s (45.3 s) | 2.50 s (RAM only) | 4.9 – 7.4 tok/s |
+| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.88 GiB** | **100.0 tok/s** (19.5 s) | **0.57 – 1.17 s prefill** (`1.92 s` full turn at 1.8K) | **17.3 – 25.3 tok/s** |
+| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~16.0 GiB + swap | 46.8 tok/s (45.3 s) | 2.50 s (16 tok reply, RAM only) | 4.9 – 7.4 tok/s |
 
-> **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the exact FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and batched sparse QSA selection beyond 2,051 tokens so speculative greedy output matches standard `step()` token-for-token (verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than fused 1-token decode (`15.3` vs `25.3 tok/s`) on short prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
-
+> **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and batched sparse QSA selection beyond 2,051 tokens so speculative greedy output matches standard `step()` token-for-token (`worst_abs_logit_diff = 0.000007` short, `0.000010` >2,051, verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than fused 1-token decode (`15.3` vs `25.3 tok/s`) on short prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
 ## Requirements (macOS / Apple Silicon)
 
 - **Apple Silicon Mac** (M5 recommended for Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerators; M3/M4 supported via Metal 3.2+ fallback paths).
