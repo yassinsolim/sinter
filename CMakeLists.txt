@@ -50,14 +50,42 @@ if(BASALT_BACKEND STREQUAL "METAL")
   target_link_libraries(sinter_metal PUBLIC warnings "-framework Metal" "-framework Foundation")
   add_dependencies(sinter_metal sinter_metallib)
 
+  find_package(Threads REQUIRED)
+
+  # Byte-level BPE tokenizer (CPU-only, zero GPU dependencies)
+  add_library(tokenizer STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/bpe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/unicode_flags.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/pretok_qwen35.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/pretok_glm4.cpp)
+  target_include_directories(tokenizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+  target_link_libraries(tokenizer PRIVATE warnings)
+
+  # Direct SSD PLE / n-gram reader (uses Darwin F_NOCACHE via platform::DirectFile)
+  add_library(ple_reader STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/ngram/ple_reader.cpp)
+  target_include_directories(ple_reader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ple_reader PUBLIC platform warnings Threads::Threads)
+
   add_executable(sinter-inspect ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_pack_inspect.cpp)
-  target_link_libraries(sinter-inspect PRIVATE sinter_metal model_file platform)
+  target_link_libraries(sinter-inspect PRIVATE sinter_metal model_file tokenizer ple_reader platform)
 
   if(BUILD_TESTING)
     get_target_property(_sinter_ml_path sinter_metallib SINTER_METALLIB_PATH)
     add_executable(test_metal_kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_kernels.cpp)
     target_link_libraries(test_metal_kernels PRIVATE sinter_metal platform)
     add_test(NAME metal_kernels COMMAND test_metal_kernels "${_sinter_ml_path}")
+
+    add_executable(tokenizer_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/tokenizer_test.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/bpe.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/pretok_qwen35.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/pretok_glm4.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer/unicode_flags.cpp)
+    target_include_directories(tokenizer_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+    target_link_libraries(tokenizer_test PRIVATE warnings)
+    add_test(NAME tokenizer_test COMMAND tokenizer_test)
   endif()
   return()
 endif()
