@@ -44,8 +44,8 @@ if(BASALT_BACKEND STREQUAL "METAL")
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qsa.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/moe_qwen4.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/stq_pair.metal
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qwen4_ops.metal)
-
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qwen4_ops.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/prefill_batch.metal)
   add_library(sinter_metal STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/metal_runtime.mm)
   target_include_directories(sinter_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(sinter_metal PRIVATE -fobjc-arc)

@@ -97,12 +97,20 @@ struct ExpertDesc {
     uint32_t n_gu;
     uint32_t n_dn;
 };
-struct BatchedStqParams { uint32_t n_embd, n_ff, layer_base, top_k; };
-struct SplitParams      { uint32_t n_head, head_dim; };
-struct RouterParams     { uint32_t n_experts, top_k, norm_topk; };
-struct SwigluParams     { uint32_t n; };
-struct MoeCombineParams { uint32_t n_embd, k; };
-struct StqHadParams     { uint32_t n, mode; };
+struct BatchedStqParams      { uint32_t n_embd, n_ff, layer_base, top_k, n_tokens; };
+struct GemmNaxParams         { int32_t M, N, K; };
+struct BatchGemmParams       { uint32_t M, N, K; };
+struct QuantI8Params         { uint32_t M, K; };
+struct HcBatchParams         { uint32_t T, n_embd, hc, hc_lr; float eps; };
+struct GdnBatchParams        { uint32_t T, h_k, h_v, S, C; float eps; int32_t gate_act; };
+struct QsaBatchParams        { uint32_t T, pos0, n_q_heads, n_kv_heads, head_dim; float scale, eps; };
+struct RouterBatchParams     { uint32_t T, n_experts, top_k, norm_topk; };
+struct MoeCombineBatchParams { uint32_t T, n_embd, k; };
+struct SplitParams           { uint32_t n_head, head_dim; };
+struct RouterParams          { uint32_t n_experts, top_k, norm_topk; };
+struct SwigluParams          { uint32_t n; };
+struct MoeCombineParams      { uint32_t n_embd, k; };
+struct StqHadParams          { uint32_t n, mode; };
 struct StqGemvParams    { uint32_t n_in, n_out, rate_n, row_idx; };
 
 }  // namespace
@@ -125,6 +133,74 @@ void compute_ple_rows(int32_t token, int32_t prev0, int32_t prev1,
         out_rows[h]     = uint32_t(cfg.ple_offset[h]     + (mixed2 % cfg.ple_vocab[h]));
         out_rows[h + 8] = uint32_t(cfg.ple_offset[h + 8] + (mixed3 % cfg.ple_vocab[h + 8]));
     }
+}
+
+// SplitMix64 PRNG for reproducible/fast sampling
+static uint64_t next_u64(uint64_t& state) noexcept {
+    state += 0x9e3779b97f4a7c15ull;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+int32_t sample_logits(const float* logits, uint32_t vocab_size, const SamplingParams& sp, uint64_t& rng_state) {
+    if (vocab_size == 0) return 0;
+    if (sp.temperature <= 0.0f) {
+        int32_t best = 0;
+        float best_v = logits[0];
+        for (uint32_t i = 1; i < vocab_size; ++i) {
+            if (logits[i] > best_v) { best_v = logits[i]; best = int32_t(i); }
+        }
+        return best;
+    }
+    const uint32_t k_cap = (sp.top_k > 0 && uint32_t(sp.top_k) < vocab_size)
+                               ? uint32_t(sp.top_k)
+                               : std::min<uint32_t>(vocab_size, 256u);
+    struct Cand { float v; int32_t id; };
+    std::vector<Cand> cands(vocab_size);
+    for (uint32_t i = 0; i < vocab_size; ++i) cands[i] = {logits[i], int32_t(i)};
+    std::partial_sort(cands.begin(), cands.begin() + k_cap, cands.end(),
+                      [](const Cand& a, const Cand& b) { return a.v > b.v; });
+    cands.resize(k_cap);
+
+    const float inv_t = 1.0f / sp.temperature;
+    const float max_v = cands[0].v;
+    double sum = 0.0;
+    std::vector<double> probs(k_cap);
+    for (uint32_t i = 0; i < k_cap; ++i) {
+        probs[i] = std::exp(double((cands[i].v - max_v) * inv_t));
+        sum += probs[i];
+    }
+    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 1.0;
+    for (uint32_t i = 0; i < k_cap; ++i) probs[i] *= inv_sum;
+
+    uint32_t keep = k_cap;
+    if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+        const double thresh = double(sp.min_p) * probs[0];
+        uint32_t n = 1;
+        while (n < keep && probs[n] >= thresh) ++n;
+        keep = n;
+    }
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        double cum = 0.0;
+        uint32_t n = 0;
+        while (n < keep) {
+            cum += probs[n++];
+            if (cum >= double(sp.top_p)) break;
+        }
+        keep = std::max<uint32_t>(1u, n);
+    }
+
+    double renorm = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) renorm += probs[i];
+    const double u = (double(next_u64(rng_state) >> 11) * (1.0 / 9007199254740992.0)) * renorm;
+    double acc = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) {
+        acc += probs[i];
+        if (u <= acc) return cands[i].id;
+    }
+    return cands[keep - 1].id;
 }
 
 Qwen4MetalEngine::~Qwen4MetalEngine() {
@@ -326,6 +402,25 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_stq_b_swiglu_  = dev_->get_pipeline("stq_batched_swiglu_dprep_f32");
     p_stq_b_dn_gemv_ = dev_->get_pipeline("stq_batched_down_gemv_f32");
     p_stq_b_dn_post_ = dev_->get_pipeline("stq_batched_down_post_f32");
+    p_quant_i8_rows_   = dev_->get_pipeline("quantize_f32_to_i8_rows");
+    p_gemm_nax_i8_     = dev_->get_pipeline("gemm_nax_i8_nt");
+    p_gemm_fp8_batch_  = dev_->get_pipeline("gemm_fp8_batch_f32");
+    p_gemm_bf16_batch_ = dev_->get_pipeline("gemm_bf16_batch_f32");
+    p_hc_norm_b_       = dev_->get_pipeline("hc_norm_streams_batch_f32");
+    p_hc_silu_b_       = dev_->get_pipeline("hc_silu_div_batch_f32");
+    p_hc_mix_b_        = dev_->get_pipeline("hc_mix_gate_batch_f32");
+    p_hc_write_b_      = dev_->get_pipeline("hc_write_batch_f32");
+    p_gdn_conv_b_      = dev_->get_pipeline("gdn_conv1d_silu_batch_f32");
+    p_gdn_ab_b_        = dev_->get_pipeline("gdn_ab_epilogue_batch_f32");
+    p_gdn_rec_b_       = dev_->get_pipeline("gdn_recurrence_batch_f32");
+    p_qsa_split_b_     = dev_->get_pipeline("qsa_split_q_gate_batch_f32");
+    p_qsa_idx_app_b_   = dev_->get_pipeline("qsa_indexer_append_batch_f32");
+    p_kv_app_fp4_b_    = dev_->get_pipeline("kv_append_fp4_batch");
+    p_qsa_prefill_fp4_ = dev_->get_pipeline("qsa_prefill_attn_fp4kv");
+    p_moe_router_b_    = dev_->get_pipeline("moe_router_topk_batch_f32");
+    p_moe_combine_b_   = dev_->get_pipeline("moe_combine_batch_f32");
+    p_ple_gate_b_      = dev_->get_pipeline("ple_gate_batch_f32");
+    p_ple_norm_conv_b_ = dev_->get_pipeline("ple_norm_conv_batch_f32");
     p_ple_gate_      = dev_->get_pipeline("ple_gate_f32");
     p_ple_norm_conv_ = dev_->get_pipeline("ple_norm_conv_f32");
     // 7. Load weight sections into UMA MetalBuffers (using pread to avoid polluting page cache)
@@ -492,6 +587,58 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     buf_ple_gate_  = dev_->alloc(cfg_.hc * sizeof(float));
 
     buf_logits_    = dev_->alloc(cfg_.vocab_size * sizeof(float));
+
+    // 12. Allocate batched NAX prefill scratch (T <= kMaxPrefillChunk = 64)
+    const uint32_t Tmax = kMaxPrefillChunk;
+    pbuf_R_      = dev_->alloc(size_t(Tmax) * hc_dim * sizeof(float));
+    pbuf_xn_     = dev_->alloc(size_t(Tmax) * hc_dim * sizeof(float));
+    pbuf_lo_     = dev_->alloc(size_t(Tmax) * cfg_.hc_lr * sizeof(float));
+    pbuf_up_     = dev_->alloc(size_t(Tmax) * hc_dim * sizeof(float));
+    pbuf_mixed_  = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+    pbuf_bo_     = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+    pbuf_inj_    = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
+    pbuf_inj2_   = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
+    pbuf_act_i8_ = dev_->alloc(size_t(Tmax) * std::max<uint32_t>(cfg_.n_embd, cfg_.n_head * cfg_.head_dim));
+    pbuf_act_sc_ = dev_->alloc(size_t(Tmax) * sizeof(float));
+
+    pbuf_qkv_    = dev_->alloc(size_t(Tmax) * C * sizeof(float));
+    pbuf_h_      = dev_->alloc(size_t(Tmax) * C * sizeof(float));
+    pbuf_alpha_  = dev_->alloc(size_t(Tmax) * cfg_.ssm_v_heads * sizeof(float));
+    pbuf_beta_   = dev_->alloc(size_t(Tmax) * cfg_.ssm_v_heads * sizeof(float));
+    pbuf_decay_  = dev_->alloc(size_t(Tmax) * cfg_.ssm_v_heads * sizeof(float));
+    pbuf_z_      = dev_->alloc(size_t(Tmax) * cfg_.ssm_v_heads * cfg_.ssm_state_size * sizeof(float));
+    pbuf_y_      = dev_->alloc(size_t(Tmax) * cfg_.ssm_v_heads * cfg_.ssm_state_size * sizeof(float));
+
+    pbuf_qfull_  = dev_->alloc(size_t(Tmax) * cfg_.n_head * 2u * cfg_.head_dim * sizeof(float));
+    pbuf_qcur_   = dev_->alloc(size_t(Tmax) * cfg_.n_head * cfg_.head_dim * sizeof(float));
+    pbuf_qgate_  = dev_->alloc(size_t(Tmax) * cfg_.n_head * cfg_.head_dim * sizeof(float));
+    pbuf_kcur_   = dev_->alloc(size_t(Tmax) * cfg_.n_head_kv * cfg_.head_dim * sizeof(float));
+    pbuf_vcur_   = dev_->alloc(size_t(Tmax) * cfg_.n_head_kv * cfg_.head_dim * sizeof(float));
+    pbuf_attn_   = dev_->alloc(size_t(Tmax) * cfg_.n_head * cfg_.head_dim * sizeof(float));
+    pbuf_idx_raw_= dev_->alloc(size_t(Tmax) * cfg_.idx_dim * sizeof(float));
+    pbuf_q_idx_  = dev_->alloc(size_t(Tmax) * cfg_.idx_n_head * cfg_.idx_dim * sizeof(float));
+    pbuf_pos_    = dev_->alloc(size_t(Tmax) * sizeof(int32_t));
+
+    pbuf_router_logits_ = dev_->alloc(size_t(Tmax) * cfg_.n_expert * sizeof(float));
+    pbuf_top_ids_       = dev_->alloc(size_t(Tmax) * cfg_.n_expert_used * sizeof(int32_t));
+    pbuf_top_w_         = dev_->alloc(size_t(Tmax) * cfg_.n_expert_used * sizeof(float));
+    pbuf_sh_gate_   = dev_->alloc(size_t(Tmax) * cfg_.n_ff * sizeof(float));
+    pbuf_sh_up_     = dev_->alloc(size_t(Tmax) * cfg_.n_ff * sizeof(float));
+    pbuf_sh_h_      = dev_->alloc(size_t(Tmax) * cfg_.n_ff * sizeof(float));
+    pbuf_sh_out_    = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+    pbuf_sh_scalar_ = dev_->alloc(size_t(Tmax) * sizeof(float));
+
+    const uint32_t max_slots = Tmax * cfg_.n_expert_used;
+    pbuf_b_xprep_   = dev_->alloc(size_t(2u) * max_slots * cfg_.n_embd * sizeof(float));
+    pbuf_b_yinner_  = dev_->alloc(size_t(2u) * max_slots * cfg_.n_ff * sizeof(float));
+    pbuf_b_hprep_   = dev_->alloc(size_t(max_slots) * cfg_.n_ff * sizeof(float));
+    pbuf_b_dinner_  = dev_->alloc(size_t(max_slots) * cfg_.n_embd * sizeof(float));
+    pbuf_exp_parts_ = dev_->alloc(size_t(max_slots) * cfg_.n_embd * sizeof(float));
+
+    pbuf_ple_emb_   = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+    pbuf_ple_key_   = dev_->alloc(size_t(Tmax) * hc_dim * sizeof(float));
+    pbuf_ple_val_   = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+    pbuf_ple_gate_  = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
 
     reset_state();
     loaded_ = true;
@@ -895,7 +1042,7 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
         run_i8_gemv(pfx + "ffn_down_shexp.weight", buf_sh_h_, buf_sh_out_);
 
         // GPU-indexed Batched Top-8 STQ-PAIR1 experts in 5 parallel dispatches (zero CPU-GPU sync!)
-        BatchedStqParams bsp{cfg_.n_embd, cfg_.n_ff, l * cfg_.n_expert, cfg_.n_expert_used};
+        BatchedStqParams bsp{cfg_.n_embd, cfg_.n_ff, l * cfg_.n_expert, cfg_.n_expert_used, 1u};
         stream_->dispatch(p_stq_b_gu_prep_, {cfg_.n_embd / 128u, cfg_.n_expert_used, 2u}, {128, 1, 1},
                           {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
                            {&buf_mixed_, 0, 3}, {&buf_b_xprep_, 0, 4}},
@@ -962,14 +1109,328 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
     }
     return best_id;
 }
+void Qwen4MetalEngine::run_i8_gemm_nax(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T) {
+    const auto& e = i8_map_.at(name);
+    QuantI8Params qp{T, e.in_dim};
+    stream_->dispatch(p_quant_i8_rows_, {T, 1, 1}, {256, 1, 1},
+                      {{&x_f32, 0, 0}, {&pbuf_act_i8_, 0, 1}, {&pbuf_act_sc_, 0, 2}},
+                      {{&qp, sizeof(qp), 3}});
+    stream_->memory_barrier();
+    GemmNaxParams gp{int32_t(T), int32_t(e.out_dim), int32_t(e.in_dim)};
+    stream_->dispatch(p_gemm_nax_i8_, {(e.out_dim + 63u) / 64u, (T + 63u) / 64u, 1}, {128, 1, 1},
+                      {{&pbuf_act_i8_, 0, 0},
+                       {&buf_dense_i8_, e.codes_off, 1},
+                       {&pbuf_act_sc_, 0, 2},
+                       {&buf_dense_i8_, e.scales_off, 3},
+                       {&y_f32, 0, 4}},
+                      {{&gp, sizeof(gp), 5}});
+}
+
+void Qwen4MetalEngine::run_fp8_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T) {
+    const auto& e = fp8_map_.at(name);
+    BatchGemmParams bp{T, e.rows, e.cols};
+    stream_->dispatch(p_gemm_fp8_batch_, {(e.rows + 3u) / 4u, (T + 3u) / 4u, 1}, {128, 1, 1},
+                      {{&buf_hc_fp8_, e.codes_off, 0},
+                       {&buf_hc_fp8_, e.scales_off, 1},
+                       {&x_f32, 0, 2},
+                       {&y_f32, 0, 3}},
+                      {{&bp, sizeof(bp), 4}});
+}
+
+void Qwen4MetalEngine::run_bf16_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T) {
+    const auto& e = dense_map_.at(name);
+    const uint32_t rows = (e.ne1 == 0) ? 1u : e.ne1;
+    BatchGemmParams bp{T, rows, e.ne0};
+    stream_->dispatch(p_gemm_bf16_batch_, {(rows + 3u) / 4u, (T + 3u) / 4u, 1}, {128, 1, 1},
+                      {{&buf_dense_, e.offset, 0}, {&x_f32, 0, 1}, {&y_f32, 0, 2}},
+                      {{&bp, sizeof(bp), 3}});
+}
+
+void Qwen4MetalEngine::run_hc_read_batch(const std::string& prefix, uint32_t T, bool compute_inject, MetalBuffer& inj_out) {
+    const auto& wn = dense_map_.at(prefix + "norm.weight");
+    HcBatchParams hp{T, cfg_.n_embd, cfg_.hc, cfg_.hc_lr, cfg_.rms_eps};
+    stream_->dispatch(p_hc_norm_b_, {cfg_.hc, T, 1}, {256, 1, 1},
+                      {{&pbuf_R_, 0, 0}, {&buf_dense_, wn.offset, 1}, {&pbuf_xn_, 0, 2}},
+                      {{&hp, sizeof(hp), 3}});
+    stream_->memory_barrier();
+    run_fp8_gemm_batch(prefix + "down.weight", pbuf_xn_, pbuf_lo_, T);
+    if (compute_inject) {
+        run_bf16_gemm_batch(prefix + "inject.weight", pbuf_xn_, inj_out, T);
+    }
+    stream_->memory_barrier();
+    stream_->dispatch(p_hc_silu_b_, {(T * cfg_.hc_lr + 127u) / 128u, 1, 1}, {128, 1, 1},
+                      {{&pbuf_lo_, 0, 0}}, {{&hp, sizeof(hp), 1}});
+    stream_->memory_barrier();
+    run_fp8_gemm_batch(prefix + "up.weight", pbuf_lo_, pbuf_up_, T);
+    stream_->memory_barrier();
+    stream_->dispatch(p_hc_mix_b_, {(cfg_.n_embd + 127u) / 128u, T, 1}, {128, 1, 1},
+                      {{&pbuf_xn_, 0, 0}, {&pbuf_up_, 0, 1}, {&pbuf_mixed_, 0, 2}},
+                      {{&hp, sizeof(hp), 3}});
+    stream_->memory_barrier();
+}
+
+void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
+                                     int32_t prev0_init, int32_t prev1_init, bool compute_last_logits) {
+    if (T == 0 || T > kMaxPrefillChunk) return;
+
+    // 1. Issue async direct-SSD PLE reads for all T tokens simultaneously (overlaps embedding + Layer 0!)
+    std::vector<uint32_t> ple_rows(size_t(T) * 16u);
+    std::vector<uint8_t> ple_raw(size_t(T) * 16u * 72u);
+    for (uint32_t t = 0; t < T; ++t) {
+        const int32_t p0 = (t >= 2) ? tokens[t - 2] : ((t == 1) ? prev1_init : prev0_init);
+        const int32_t p1 = (t >= 1) ? tokens[t - 1] : prev1_init;
+        compute_ple_rows(tokens[t], p0, p1, cfg_, ple_rows.data() + size_t(t) * 16u);
+    }
+    auto ple_ticket = ple_reader_.issue(ple_rows.data(), size_t(T) * 16u, ple_raw.data());
+
+    // 2. Embed all T tokens -> broadcast across 4 HC streams in pbuf_R_[T, 4, 2048]
+    auto* R = static_cast<float*>(pbuf_R_.host_ptr());
+    auto* pos_arr = static_cast<int32_t*>(pbuf_pos_.host_ptr());
+    float emb[2048];
+    for (uint32_t t = 0; t < T; ++t) {
+        embed_token_q8_0(tokens[t], emb);
+        for (uint32_t c = 0; c < cfg_.hc; ++c) {
+            std::memcpy(R + (size_t(t) * cfg_.hc + c) * cfg_.n_embd, emb, cfg_.n_embd * sizeof(float));
+        }
+        pos_arr[t] = int32_t(pos0 + t);
+    }
+
+    const uint32_t C = (2u * cfg_.ssm_k_heads + cfg_.ssm_v_heads) * cfg_.ssm_state_size;
+    const uint32_t hc_dim = cfg_.hc * cfg_.n_embd;
+    HcBatchParams hp{T, cfg_.n_embd, cfg_.hc, cfg_.hc_lr, cfg_.rms_eps};
+
+    stream_->begin();
+    uint32_t gdn_idx = 0, qsa_idx = 0;
+    for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        const bool is_qsa = (l % cfg_.qsa_interval) == (cfg_.qsa_interval - 1u);
+
+        if (l == 1) {
+            stream_->commit_and_wait();
+            std::string perr;
+            ple_reader_.collect(ple_ticket, perr);
+            auto* pe = static_cast<float*>(pbuf_ple_emb_.host_ptr());
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t h = 0; h < 16u; ++h) {
+                    dequant_iq4_nl_row(ple_raw.data() + (size_t(t) * 16u + h) * 72u,
+                                       pe + size_t(t) * cfg_.n_embd + h * cfg_.ple_dim, cfg_.ple_dim);
+                }
+            }
+            stream_->begin();
+            run_bf16_gemm_batch("blk.1.ple_key.weight", pbuf_ple_emb_, pbuf_ple_key_, T);
+            run_bf16_gemm_batch("blk.1.ple_value.weight", pbuf_ple_emb_, pbuf_ple_val_, T);
+            stream_->memory_barrier();
+            stream_->dispatch(p_ple_gate_b_, {cfg_.hc, T, 1}, {256, 1, 1},
+                              {{&pbuf_ple_key_, 0, 0},
+                               {&pbuf_R_, 0, 1},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_norm_key.weight").offset, 2},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_norm_query.weight").offset, 3},
+                               {&pbuf_ple_gate_, 0, 4}},
+                              {{&hp, sizeof(hp), 5}});
+            stream_->memory_barrier();
+            stream_->dispatch(p_ple_norm_conv_b_, {cfg_.hc, 1, 1}, {256, 1, 1},
+                              {{&pbuf_R_, 0, 0},
+                               {&pbuf_ple_val_, 0, 1},
+                               {&pbuf_ple_gate_, 0, 2},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_norm_conv.weight").offset, 3},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_conv1d.weight").offset, 4},
+                               {&ple_hist_, 0, 5}},
+                              {{&hp, sizeof(hp), 6}});
+            stream_->memory_barrier();
+        }
+
+        // ---- Half 1: Mixer (M5 NAX INT8 GEMM for all dense_i8 projections!) ----
+        run_hc_read_batch(pfx + "hc_attn_", T, /*compute_inject=*/true, pbuf_inj_);
+
+        if (!is_qsa) {
+            run_i8_gemm_nax(pfx + "attn_qkv.weight", pbuf_mixed_, pbuf_qkv_, T);
+            run_i8_gemm_nax(pfx + "attn_gate.weight", pbuf_mixed_, pbuf_z_, T);
+            run_bf16_gemm_batch(pfx + "ssm_alpha.weight", pbuf_mixed_, pbuf_alpha_, T);
+            run_bf16_gemm_batch(pfx + "ssm_beta.weight", pbuf_mixed_, pbuf_beta_, T);
+            stream_->memory_barrier();
+
+            GdnBatchParams gp{T, cfg_.ssm_k_heads, cfg_.ssm_v_heads, cfg_.ssm_state_size, C, cfg_.rms_eps, 0};
+            stream_->dispatch(p_gdn_conv_b_, {(C + 127u) / 128u, 1, 1}, {128, 1, 1},
+                              {{&pbuf_qkv_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_conv1d.weight").offset, 1},
+                               {&gdn_conv_hist_[gdn_idx], 0, 2},
+                               {&pbuf_h_, 0, 3}},
+                              {{&gp, sizeof(gp), 4}});
+            stream_->dispatch(p_gdn_ab_b_, {(T * cfg_.ssm_v_heads + 63u) / 64u, 1, 1}, {64, 1, 1},
+                              {{&pbuf_alpha_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_dt.bias").offset, 1},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_a").offset, 2},
+                               {&pbuf_decay_, 0, 3},
+                               {&pbuf_beta_, 0, 4}},
+                              {{&gp, sizeof(gp), 5}});
+            stream_->memory_barrier();
+            stream_->dispatch(p_gdn_rec_b_, {cfg_.ssm_v_heads, 1, 1}, {128, 1, 1},
+                              {{&gdn_state_[gdn_idx], 0, 0},
+                               {&pbuf_h_, 0, 1},
+                               {&pbuf_decay_, 0, 2},
+                               {&pbuf_beta_, 0, 3},
+                               {&pbuf_z_, 0, 4},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_norm.weight").offset, 5},
+                               {&pbuf_y_, 0, 6}},
+                              {{&gp, sizeof(gp), 7}});
+            stream_->memory_barrier();
+            run_i8_gemm_nax(pfx + "ssm_out.weight", pbuf_y_, pbuf_bo_, T);
+            ++gdn_idx;
+        } else {
+            run_bf16_gemm_batch(pfx + "indexer.k_proj.weight", pbuf_mixed_, pbuf_idx_raw_, T);
+            run_bf16_gemm_batch(pfx + "indexer.q_proj.weight", pbuf_mixed_, pbuf_q_idx_, T);
+            run_i8_gemm_nax(pfx + "attn_q.weight", pbuf_mixed_, pbuf_qfull_, T);
+            run_i8_gemm_nax(pfx + "attn_k.weight", pbuf_mixed_, pbuf_kcur_, T);
+            run_i8_gemm_nax(pfx + "attn_v.weight", pbuf_mixed_, pbuf_vcur_, T);
+            stream_->memory_barrier();
+
+            QsaBatchParams qp{T, pos0, cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim,
+                              1.0f / std::sqrt(float(cfg_.head_dim)), cfg_.rms_eps};
+            stream_->dispatch(p_qsa_idx_app_b_, {1, 1, 1}, {128, 1, 1},
+                              {{&pbuf_idx_raw_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "indexer.k_norm.weight").offset, 1},
+                               {&buf_cos_tab_, 0, 2},
+                               {&buf_sin_tab_, 0, 3},
+                               {&qsa_idx_tail_[qsa_idx], 0, 4},
+                               {&qsa_idx_dead_[qsa_idx], 0, 5},
+                               {&qsa_idx_pooled_[qsa_idx], 0, 6}},
+                              {{&qp, sizeof(qp), 7}});
+            stream_->dispatch(p_qsa_split_b_, {(T * cfg_.n_head * cfg_.head_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
+                              {{&pbuf_qfull_, 0, 0}, {&pbuf_qcur_, 0, 1}, {&pbuf_qgate_, 0, 2}},
+                              {{&qp, sizeof(qp), 3}});
+            stream_->memory_barrier();
+
+            RmsNormParams rq{T * cfg_.n_head, cfg_.head_dim, cfg_.rms_eps};
+            RmsNormParams rk{T * cfg_.n_head_kv, cfg_.head_dim, cfg_.rms_eps};
+            stream_->dispatch(p_rmsnorm_, {(rq.rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                              {{&pbuf_qcur_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "attn_q_norm.weight").offset, 1},
+                               {&pbuf_qcur_, 0, 2}},
+                              {{&rq, sizeof(rq), 3}});
+            stream_->dispatch(p_rmsnorm_, {(rk.rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                              {{&pbuf_kcur_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "attn_k_norm.weight").offset, 1},
+                               {&pbuf_kcur_, 0, 2}},
+                              {{&rk, sizeof(rk), 3}});
+            stream_->memory_barrier();
+
+            RopeParams rpq{T, cfg_.n_head, cfg_.head_dim, cfg_.rope_dim, cfg_.rope_theta};
+            RopeParams rpk{T, cfg_.n_head_kv, cfg_.head_dim, cfg_.rope_dim, cfg_.rope_theta};
+            stream_->dispatch(p_rope_tab_, {1, cfg_.n_head, T}, {cfg_.rope_dim / 2u, 1, 1},
+                              {{&pbuf_qcur_, 0, 0}, {&pbuf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
+                              {{&rpq, sizeof(rpq), 4}});
+            stream_->dispatch(p_rope_tab_, {1, cfg_.n_head_kv, T}, {cfg_.rope_dim / 2u, 1, 1},
+                              {{&pbuf_kcur_, 0, 0}, {&pbuf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
+                              {{&rpk, sizeof(rpk), 4}});
+            stream_->memory_barrier();
+
+            stream_->dispatch(p_kv_app_fp4_b_, {cfg_.n_head_kv, T, 1}, {256, 1, 1},
+                              {{&pbuf_kcur_, 0, 0}, {&pbuf_vcur_, 0, 1},
+                               {&qsa_k_fp4_[qsa_idx], 0, 2}, {&qsa_v_fp4_[qsa_idx], 0, 3}},
+                              {{&qp, sizeof(qp), 4}});
+            stream_->memory_barrier();
+
+            // Causal batched attention over NVFP4 KV cache
+            stream_->dispatch(p_qsa_prefill_fp4_, {cfg_.n_head, T, 1}, {256, 1, 1},
+                              {{&pbuf_qcur_, 0, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
+                               {&pbuf_qgate_, 0, 3}, {&pbuf_attn_, 0, 4}},
+                              {{&qp, sizeof(qp), 5}});
+            stream_->memory_barrier();
+            run_i8_gemm_nax(pfx + "attn_output.weight", pbuf_attn_, pbuf_bo_, T);
+            ++qsa_idx;
+        }
+        stream_->memory_barrier();
+        stream_->dispatch(p_hc_write_b_, {(hc_dim + 127u) / 128u, T, 1}, {128, 1, 1},
+                          {{&pbuf_R_, 0, 0}, {&pbuf_bo_, 0, 1}, {&pbuf_inj_, 0, 2}},
+                          {{&hp, sizeof(hp), 3}});
+        stream_->memory_barrier();
+
+        // ---- Half 2: MoE (NAX shared expert + batched Top-8 STQ-PAIR1 across all T tokens!) ----
+        run_hc_read_batch(pfx + "hc_ffn_", T, /*compute_inject=*/true, pbuf_inj2_);
+        run_bf16_gemm_batch(pfx + "ffn_gate_inp.weight", pbuf_mixed_, pbuf_router_logits_, T);
+        run_i8_gemm_nax(pfx + "ffn_gate_shexp.weight", pbuf_mixed_, pbuf_sh_gate_, T);
+        run_i8_gemm_nax(pfx + "ffn_up_shexp.weight", pbuf_mixed_, pbuf_sh_up_, T);
+        run_bf16_gemm_batch(pfx + "ffn_gate_inp_shexp.weight", pbuf_mixed_, pbuf_sh_scalar_, T);
+        stream_->memory_barrier();
+
+        RouterBatchParams rbp{T, cfg_.n_expert, cfg_.n_expert_used, 1u};
+        stream_->dispatch(p_moe_router_b_, {T, 1, 1}, {256, 1, 1},
+                          {{&pbuf_router_logits_, 0, 0}, {&pbuf_top_ids_, 0, 1}, {&pbuf_top_w_, 0, 2}},
+                          {{&rbp, sizeof(rbp), 3}});
+        SwigluParams sp{T * cfg_.n_ff};
+        stream_->dispatch(p_swiglu_, {((T * cfg_.n_ff) / 4u + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&pbuf_sh_gate_, 0, 0}, {&pbuf_sh_up_, 0, 1}, {&pbuf_sh_h_, 0, 2}},
+                          {{&sp, sizeof(sp), 3}});
+        stream_->memory_barrier();
+        run_i8_gemm_nax(pfx + "ffn_down_shexp.weight", pbuf_sh_h_, pbuf_sh_out_, T);
+
+        const uint32_t total_slots = T * cfg_.n_expert_used;
+        BatchedStqParams bsp{cfg_.n_embd, cfg_.n_ff, l * cfg_.n_expert, cfg_.n_expert_used, T};
+        stream_->dispatch(p_stq_b_gu_prep_, {cfg_.n_embd / 128u, total_slots, 2u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                           {&pbuf_mixed_, 0, 3}, {&pbuf_b_xprep_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_gu_gemv_, {cfg_.n_ff / 16u, total_slots, 2u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                           {&pbuf_b_xprep_, 0, 3}, {&pbuf_b_yinner_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_swiglu_, {cfg_.n_ff / 128u, total_slots, 1u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                           {&pbuf_b_yinner_, 0, 3}, {&pbuf_b_hprep_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_dn_gemv_, {cfg_.n_embd / 16u, total_slots, 1u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                           {&pbuf_b_hprep_, 0, 3}, {&pbuf_b_dinner_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_dn_post_, {cfg_.n_embd / 128u, total_slots, 1u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                           {&pbuf_b_dinner_, 0, 3}, {&pbuf_exp_parts_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+
+        MoeCombineBatchParams mcp{T, cfg_.n_embd, cfg_.n_expert_used};
+        stream_->dispatch(p_moe_combine_b_, {(cfg_.n_embd + 127u) / 128u, T, 1}, {128, 1, 1},
+                          {{&pbuf_exp_parts_, 0, 0}, {&pbuf_top_w_, 0, 1},
+                           {&pbuf_sh_out_, 0, 2}, {&pbuf_sh_scalar_, 0, 3}, {&pbuf_bo_, 0, 4}},
+                          {{&mcp, sizeof(mcp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_hc_write_b_, {(hc_dim + 127u) / 128u, T, 1}, {128, 1, 1},
+                          {{&pbuf_R_, 0, 0}, {&pbuf_bo_, 0, 1}, {&pbuf_inj2_, 0, 2}},
+                          {{&hp, sizeof(hp), 3}});
+        stream_->memory_barrier();
+    }
+
+    stream_->commit_and_wait();
+
+    if (!compute_last_logits) return;
+
+    // Copy last token's final residual pbuf_R_[T-1] -> buf_R_ and run output_hc + head_i8 once!
+    std::memcpy(buf_R_.host_ptr(),
+                static_cast<const float*>(pbuf_R_.host_ptr()) + size_t(T - 1u) * hc_dim,
+                size_t(hc_dim) * sizeof(float));
+    stream_->begin();
+    run_hc_read("output_hc_", /*compute_inject=*/false, buf_inj_);
+    GemvParams head_p{cfg_.vocab_size, cfg_.n_embd, 1.0f};
+    stream_->dispatch(p_gemv_i8_, {(cfg_.vocab_size + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&buf_head_i8_, 0, 0},
+                       {&buf_head_i8_, head_scales_off_, 1},
+                       {&buf_mixed_, 0, 2},
+                       {&buf_logits_, 0, 3}},
+                      {{&head_p, sizeof(head_p), 4}});
+    stream_->commit_and_wait();
+}
 
 bool Qwen4MetalEngine::generate(const std::string& prompt,
                                 uint32_t max_tokens,
-                                bool greedy,
+                                const SamplingParams& sp,
                                 std::string& output_text,
                                 Qwen4MetalStats& stats,
-                                std::string& err) {
-    (void)greedy;
+                                std::string& err,
+                                const TokenCallback& on_token) {
     if (!loaded_) { err = "engine not loaded"; return false; }
 
     std::vector<int32_t> tokens;
@@ -980,41 +1441,96 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
     stats = Qwen4MetalStats{};
     stats.prompt_tokens = uint32_t(tokens.size());
     stats.gpu_allocated_bytes = dev_->current_allocated_bytes();
+    stats.finish_reason = "length";
 
-    // Prefill token-by-token (Phase 2 baseline; Phase 3 will batch with NAX GEMM)
+    uint64_t rng = sp.seed ? sp.seed
+                           : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+
+    // Batched M5 NAX prefill in chunks of up to kMaxPrefillChunk (64) tokens (uses step() for T==1)
     const auto t_pre0 = std::chrono::steady_clock::now();
-    int32_t next_tok = -1;
-    for (uint32_t i = 0; i < tokens.size(); ++i) {
-        const int32_t prev0 = (i >= 2) ? tokens[i - 2] : -1;
-        const int32_t prev1 = (i >= 1) ? tokens[i - 1] : -1;
-        const bool last = (i + 1 == tokens.size());
-        next_tok = step(tokens[i], prev0, prev1, i, last);
+    const uint32_t n_prompt = uint32_t(tokens.size());
+    if (n_prompt == 1u) {
+        step(tokens[0], -1, -1, 0, /*compute_logits=*/true);
+    } else {
+        uint32_t off = 0;
+        while (off < n_prompt) {
+            const uint32_t chunk = std::min<uint32_t>(kMaxPrefillChunk, n_prompt - off);
+            const int32_t p0 = (off >= 2) ? tokens[off - 2] : -1;
+            const int32_t p1 = (off >= 1) ? tokens[off - 1] : -1;
+            const bool is_last = (off + chunk == n_prompt);
+            if (chunk == 1u) {
+                step(tokens[off], p0, p1, off, is_last);
+            } else {
+                prefill_chunk(tokens.data() + off, chunk, off, p0, p1, is_last);
+            }
+            off += chunk;
+        }
     }
     stats.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
-    // Decode loop
+    int32_t next_tok = sample_logits(static_cast<const float*>(buf_logits_.host_ptr()),
+                                     cfg_.vocab_size, sp, rng);
+
     output_text.clear();
     const auto t_dec0 = std::chrono::steady_clock::now();
-    uint32_t pos = uint32_t(tokens.size());
-    int32_t prev0 = (tokens.size() >= 2) ? tokens[tokens.size() - 2] : -1;
+    uint32_t pos = n_prompt;
+    int32_t prev0 = (n_prompt >= 2) ? tokens[n_prompt - 2] : -1;
     int32_t prev1 = tokens.back();
 
     for (uint32_t g = 0; g < max_tokens && pos < cfg_.max_seq; ++g) {
-        if (next_tok == cfg_.eos_token_id || next_tok == cfg_.ple_eos_token_id) break;
-        output_text += tok_.token_bytes(next_tok);
-        std::fwrite(tok_.token_bytes(next_tok).data(), 1, tok_.token_bytes(next_tok).size(), stdout);
-        std::fflush(stdout);
+        if (next_tok == cfg_.eos_token_id || next_tok == cfg_.ple_eos_token_id) {
+            stats.finish_reason = "stop";
+            break;
+        }
+        const std::string& piece = tok_.token_bytes(next_tok);
+        output_text += piece;
         ++stats.gen_tokens;
+
+        // Check stop sequences
+        bool hit_stop = false;
+        for (const auto& s : sp.stop) {
+            if (!s.empty() && output_text.size() >= s.size() &&
+                output_text.compare(output_text.size() - s.size(), s.size(), s) == 0) {
+                output_text.resize(output_text.size() - s.size());
+                stats.finish_reason = "stop";
+                hit_stop = true;
+                break;
+            }
+        }
+        if (hit_stop) break;
+
+        if (on_token && !on_token(piece, next_tok)) {
+            stats.finish_reason = "stop";
+            break;
+        }
         if (g + 1 == max_tokens) break;
 
         const int32_t cur = next_tok;
-        next_tok = step(cur, prev0, prev1, pos, /*compute_logits=*/true);
+        step(cur, prev0, prev1, pos, /*compute_logits=*/true);
+        next_tok = sample_logits(static_cast<const float*>(buf_logits_.host_ptr()),
+                                 cfg_.vocab_size, sp, rng);
         prev0 = prev1;
         prev1 = cur;
         ++pos;
     }
     stats.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     return true;
+}
+
+bool Qwen4MetalEngine::generate(const std::string& prompt,
+                                uint32_t max_tokens,
+                                bool greedy,
+                                std::string& output_text,
+                                Qwen4MetalStats& stats,
+                                std::string& err) {
+    SamplingParams sp;
+    sp.temperature = greedy ? 0.0f : 0.7f;
+    return generate(prompt, max_tokens, sp, output_text, stats, err,
+                    [](const std::string& piece, int32_t) {
+                        std::fwrite(piece.data(), 1, piece.size(), stdout);
+                        std::fflush(stdout);
+                        return true;
+                    });
 }
 
 }  // namespace basalt::metal

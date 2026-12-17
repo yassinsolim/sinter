@@ -12,6 +12,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/program/tokenizer.hpp"
 
+#include <functional>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -57,6 +58,21 @@ struct Qwen4MetalConfig {
 void compute_ple_rows(int32_t token, int32_t prev0, int32_t prev1,
                       const Qwen4MetalConfig& cfg, uint32_t out_rows[16]) noexcept;
 
+struct SamplingParams {
+    float temperature = 0.0f;       // 0.0 = greedy argmax
+    int32_t top_k = 20;             // <= 0 disables top-k
+    float top_p = 0.95f;            // >= 1.0 disables top-p
+    float min_p = 0.0f;             // <= 0.0 disables min-p
+    uint64_t seed = 0;              // 0 = random_device
+    std::vector<std::string> stop;  // optional stop sequences
+};
+
+/// Callback invoked for each generated token's UTF-8 piece. Return false to abort generation early.
+using TokenCallback = std::function<bool(const std::string& token_text, int32_t token_id)>;
+
+/// Sample one token ID from FP32 logits[vocab_size] according to SamplingParams.
+int32_t sample_logits(const float* logits, uint32_t vocab_size, const SamplingParams& sp, uint64_t& rng_state);
+
 struct Qwen4MetalStats {
     double load_s = 0.0;
     double prefill_s = 0.0;
@@ -64,6 +80,7 @@ struct Qwen4MetalStats {
     uint32_t prompt_tokens = 0;
     uint32_t gen_tokens = 0;
     uint64_t gpu_allocated_bytes = 0;
+    std::string finish_reason = "stop";
 };
 
 class Qwen4MetalEngine {
@@ -83,17 +100,29 @@ public:
     /// Reset recurrent GDN state, PLE conv history, and KV cache position for a new sequence.
     void reset_state();
 
-    /// Run one token through all 40 layers + lm_head, returning argmax next token ID (and filling logits if non-null).
+    /// Run one token through all 40 layers + lm_head, returning argmax next token ID (or -1 if !compute_logits).
     int32_t step(int32_t token, int32_t prev0, int32_t prev1, uint32_t pos, bool compute_logits = true);
 
-    /// Generate up to max_tokens from a UTF-8 prompt string.
+    /// Batched M5 NAX prefill for a contiguous chunk of T tokens (1 <= T <= kMaxPrefillChunk) at [pos0..pos0+T-1].
+    void prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
+                       int32_t prev0_init, int32_t prev1_init, bool compute_last_logits);
+
+    /// Generate up to max_tokens from a UTF-8 prompt string (supports NAX batched prefill, sampling, and live streaming).
+    bool generate(const std::string& prompt,
+                  uint32_t max_tokens,
+                  const SamplingParams& sp,
+                  std::string& output_text,
+                  Qwen4MetalStats& stats,
+                  std::string& err,
+                  const TokenCallback& on_token = nullptr);
+
+    /// Legacy greedy overload for CLI convenience.
     bool generate(const std::string& prompt,
                   uint32_t max_tokens,
                   bool greedy,
                   std::string& output_text,
                   Qwen4MetalStats& stats,
                   std::string& err);
-
     const Qwen4MetalConfig& config() const noexcept { return cfg_; }
     const basalt::program::Tokenizer& tokenizer() const noexcept { return tok_; }
 
@@ -124,10 +153,16 @@ private:
         uint32_t d_type = 0;
     };
 
+    static constexpr uint32_t kMaxPrefillChunk = 64;
+
     void run_hc_read(const std::string& prefix, bool compute_inject, MetalBuffer& inj_out);
     void run_i8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
     void run_bf16_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
     void run_fp8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
+    void run_hc_read_batch(const std::string& prefix, uint32_t T, bool compute_inject, MetalBuffer& inj_out);
+    void run_i8_gemm_nax(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T);
+    void run_bf16_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T);
+    void run_fp8_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T);
     void run_stq_expert(uint32_t layer, uint32_t expert_id, uint32_t slot);
     void embed_token_q8_0(int32_t token, float* dst_2048);
     Qwen4MetalConfig cfg_;
@@ -149,6 +184,12 @@ private:
     MetalPipeline p_stq_had_, p_stq_gemv_;
     MetalPipeline p_stq_b_gu_prep_, p_stq_b_gu_gemv_, p_stq_b_swiglu_, p_stq_b_dn_gemv_, p_stq_b_dn_post_;
     MetalPipeline p_ple_gate_, p_ple_norm_conv_;
+    // Batched NAX prefill pipelines
+    MetalPipeline p_quant_i8_rows_, p_gemm_nax_i8_, p_gemm_fp8_batch_, p_gemm_bf16_batch_;
+    MetalPipeline p_hc_norm_b_, p_hc_silu_b_, p_hc_mix_b_, p_hc_write_b_;
+    MetalPipeline p_gdn_conv_b_, p_gdn_ab_b_, p_gdn_rec_b_;
+    MetalPipeline p_qsa_split_b_, p_qsa_idx_app_b_, p_kv_app_fp4_b_, p_qsa_prefill_fp4_;
+    MetalPipeline p_moe_router_b_, p_moe_combine_b_, p_ple_gate_b_, p_ple_norm_conv_b_;
 
     // Weight sections in UMA MetalBuffers
     MetalBuffer buf_dense_;      // 124 MiB
@@ -195,6 +236,16 @@ private:
     MetalBuffer buf_b_xprep_, buf_b_yinner_, buf_b_hprep_, buf_b_dinner_;
     MetalBuffer buf_ple_emb_, buf_ple_key_, buf_ple_val_, buf_ple_gate_;
     MetalBuffer buf_logits_;
+    // Batched NAX prefill scratch (sized for kMaxPrefillChunk = 64 tokens; ~85 MiB total)
+    MetalBuffer pbuf_R_, pbuf_xn_, pbuf_lo_, pbuf_up_, pbuf_mixed_, pbuf_bo_, pbuf_inj_, pbuf_inj2_;
+    MetalBuffer pbuf_act_i8_, pbuf_act_sc_;
+    MetalBuffer pbuf_qkv_, pbuf_h_, pbuf_alpha_, pbuf_beta_, pbuf_decay_, pbuf_z_, pbuf_y_;
+    MetalBuffer pbuf_qfull_, pbuf_qcur_, pbuf_qgate_, pbuf_kcur_, pbuf_vcur_, pbuf_attn_;
+    MetalBuffer pbuf_idx_raw_, pbuf_q_idx_, pbuf_pos_;
+    MetalBuffer pbuf_router_logits_, pbuf_top_ids_, pbuf_top_w_;
+    MetalBuffer pbuf_sh_gate_, pbuf_sh_up_, pbuf_sh_h_, pbuf_sh_out_, pbuf_sh_scalar_;
+    MetalBuffer pbuf_b_xprep_, pbuf_b_yinner_, pbuf_b_hprep_, pbuf_b_dinner_, pbuf_exp_parts_;
+    MetalBuffer pbuf_ple_emb_, pbuf_ple_key_, pbuf_ple_val_, pbuf_ple_gate_;
 };
 
 }  // namespace basalt::metal

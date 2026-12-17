@@ -186,34 +186,36 @@ struct BatchedStqParams {
     uint n_ff;        // 512
     uint layer_base;  // layer * n_expert
     uint top_k;       // 8
+    uint n_tokens;    // 1 for decode, T for batched prefill (grid.y = n_tokens * top_k)
 };
 
-// Batched pre-Hadamard for all top_k experts' gate & up:
-//   x_g_prep[k] = H(suh_g[e_k] * mixed)
-//   x_u_prep[k] = H(suh_u[e_k] * mixed)
-// Dispatch: grid = (n_embd / 128, top_k, 2), tg = (128, 1, 1)  (z=0: gate, z=1: up)
+// Batched pre-Hadamard for all (n_tokens * top_k) slots' gate & up:
+//   slot = t * top_k + k, reads mixed[t, :]
+// Dispatch: grid = (n_embd / 128, n_tokens * top_k, 2), tg = (128, 1, 1)  (z=0: gate, z=1: up)
 kernel void stq_batched_gu_prep_f32(
     device const uchar*      experts [[buffer(0)]],
     device const ExpertDesc* descs   [[buffer(1)]],
-    device const int32_t*    top_ids [[buffer(2)]],
-    device const float*      mixed   [[buffer(3)]],
-    device float*            x_prep  [[buffer(4)]],  // [2, top_k, n_embd]
+    device const int32_t*    top_ids [[buffer(2)]],  // [n_tokens * top_k]
+    device const float*      mixed   [[buffer(3)]],  // [n_tokens, n_embd]
+    device float*            x_prep  [[buffer(4)]],  // [2, n_tokens * top_k, n_embd]
     constant BatchedStqParams& p     [[buffer(5)]],
     uint3 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    const uint blk = tgid.x;
-    const uint k   = tgid.y;
-    const uint gu  = tgid.z;  // 0 = gate, 1 = up
-    const uint idx = blk * 128u + tid;
-    if (k >= p.top_k || idx >= p.n_embd) return;
+    const uint blk   = tgid.x;
+    const uint slot  = tgid.y;
+    const uint gu    = tgid.z;
+    const uint total = p.n_tokens * p.top_k;
+    const uint idx   = blk * 128u + tid;
+    if (slot >= total || idx >= p.n_embd) return;
+    const uint tok   = slot / p.top_k;
 
-    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[slot])];
     const ulong suh_off = ed.vec_off + (gu == 0u ? 0ul : 2ul * ulong(p.n_embd + p.n_ff));
     device const half* suh = (device const half*)(experts + suh_off);
 
     threadgroup float buf[128];
-    buf[tid] = mixed[idx] * float(suh[idx]);
+    buf[tid] = mixed[ulong(tok) * ulong(p.n_embd) + idx] * float(suh[idx]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint h = 1u; h < 128u; h <<= 1) {
         const float a = buf[tid];
@@ -222,7 +224,7 @@ kernel void stq_batched_gu_prep_f32(
         buf[tid] = (tid & h) ? (b - a) : (a + b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    x_prep[(ulong(gu) * ulong(p.top_k) + ulong(k)) * ulong(p.n_embd) + idx] = buf[tid] * rsqrt(128.0f);
+    x_prep[(ulong(gu) * ulong(total) + ulong(slot)) * ulong(p.n_embd) + idx] = buf[tid] * rsqrt(128.0f);
 }
 
 // Batched STQ-PAIR1 Gate & Up inner GEMV across all top_k experts in parallel!
@@ -237,10 +239,11 @@ kernel void stq_batched_gu_gemv_f32(
     uint3 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    const uint nt = tgid.x;
-    const uint k  = tgid.y;
-    const uint gu = tgid.z;
-    if (k >= p.top_k || nt >= (p.n_ff >> 4)) return;
+    const uint nt    = tgid.x;
+    const uint k     = tgid.y;
+    const uint gu    = tgid.z;
+    const uint total = p.n_tokens * p.top_k;
+    if (k >= total || nt >= (p.n_ff >> 4)) return;
 
     const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
     const uint rate_n = ed.n_gu;
@@ -248,8 +251,7 @@ kernel void stq_batched_gu_gemv_f32(
     const PairRow pr = kPairRows[(rate_n - 24u) >> 1];
     const uint kt_n = p.n_embd >> 4;
     device const uint* W = (device const uint*)(experts + (gu == 0u ? ed.gate_off : ed.up_off));
-    device const float* xp = x_prep + (ulong(gu) * ulong(p.top_k) + ulong(k)) * ulong(p.n_embd);
-
+    device const float* xp = x_prep + (ulong(gu) * ulong(total) + ulong(k)) * ulong(p.n_embd);
     const ulong band_base = ulong(nt >> 1) * ulong(kt_n) * 2ul * ulong(W_words) + ulong(nt & 1u) * ulong(W_words);
     const ulong kt_stride = 2ul * ulong(W_words);
 
@@ -275,7 +277,7 @@ kernel void stq_batched_gu_gemv_f32(
     if (tid < 16u) {
         float sum = 0.0f;
         for (uint i = 0u; i < 8u; ++i) sum += partial[tid][i];
-        y_inner[(ulong(gu) * ulong(p.top_k) + ulong(k)) * ulong(p.n_ff) + nt * 16u + tid] = sum;
+        y_inner[(ulong(gu) * ulong(total) + ulong(k)) * ulong(p.n_ff) + nt * 16u + tid] = sum;
     }
 }
 
@@ -292,10 +294,11 @@ kernel void stq_batched_swiglu_dprep_f32(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    const uint blk = tgid.x;
-    const uint k   = tgid.y;
-    const uint idx = blk * 128u + tid;
-    if (k >= p.top_k || idx >= p.n_ff) return;
+    const uint blk   = tgid.x;
+    const uint k     = tgid.y;
+    const uint total = p.n_tokens * p.top_k;
+    const uint idx   = blk * 128u + tid;
+    if (k >= total || idx >= p.n_ff) return;
 
     const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
     device const half* svh_g = (device const half*)(experts + ed.vec_off + 2ul * ulong(p.n_embd));
@@ -304,7 +307,7 @@ kernel void stq_batched_swiglu_dprep_f32(
 
     threadgroup float bg[128], bu[128];
     bg[tid] = y_inner[ulong(k) * ulong(p.n_ff) + idx];
-    bu[tid] = y_inner[(ulong(p.top_k) + ulong(k)) * ulong(p.n_ff) + idx];
+    bu[tid] = y_inner[(ulong(total) + ulong(k)) * ulong(p.n_ff) + idx];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint h = 1u; h < 128u; h <<= 1) {
         const float ag = bg[tid], bbg = bg[tid ^ h];
@@ -343,10 +346,10 @@ kernel void stq_batched_down_gemv_f32(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    const uint nt = tgid.x;
-    const uint k  = tgid.y;
-    if (k >= p.top_k || nt >= (p.n_embd >> 4)) return;
-
+    const uint nt    = tgid.x;
+    const uint k     = tgid.y;
+    const uint total = p.n_tokens * p.top_k;
+    if (k >= total || nt >= (p.n_embd >> 4)) return;
     const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
     const uint rate_n = ed.n_dn;
     const uint W_words = rate_n >> 1;
@@ -396,11 +399,11 @@ kernel void stq_batched_down_post_f32(
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  tid                        [[thread_index_in_threadgroup]])
 {
-    const uint blk = tgid.x;
-    const uint k   = tgid.y;
-    const uint idx = blk * 128u + tid;
-    if (k >= p.top_k || idx >= p.n_embd) return;
-
+    const uint blk   = tgid.x;
+    const uint k     = tgid.y;
+    const uint total = p.n_tokens * p.top_k;
+    const uint idx   = blk * 128u + tid;
+    if (k >= total || idx >= p.n_embd) return;
     const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
     device const half* svh_d = (device const half*)(experts + ed.vec_off + 4ul * ulong(p.n_embd + p.n_ff) + 2ul * ulong(p.n_ff));
 
