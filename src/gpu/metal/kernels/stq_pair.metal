@@ -167,3 +167,251 @@ kernel void gemv_stq_pair1_f32(
         y[nt * 16u + tid] = sum;
     }
 }
+
+// -----------------------------------------------------------------------------
+// GPU-indexed Top-K Batched STQ-PAIR1 Expert Kernels (zero CPU-GPU sync per layer!)
+// ExpertDesc table lives in GPU memory: [n_layers * n_expert] entries.
+// -----------------------------------------------------------------------------
+struct ExpertDesc {
+    ulong gate_off;   // byte offset in experts_buf
+    ulong up_off;     // byte offset
+    ulong down_off;   // byte offset
+    ulong vec_off;    // byte offset of 6 FP16 vectors: [suh_g, svh_g, suh_u, svh_u, suh_d, svh_d]
+    uint  n_gu;       // rate_n for gate & up (even 24..64)
+    uint  n_dn;       // rate_n for down (even 24..64)
+};
+
+struct BatchedStqParams {
+    uint n_embd;      // 2048
+    uint n_ff;        // 512
+    uint layer_base;  // layer * n_expert
+    uint top_k;       // 8
+};
+
+// Batched pre-Hadamard for all top_k experts' gate & up:
+//   x_g_prep[k] = H(suh_g[e_k] * mixed)
+//   x_u_prep[k] = H(suh_u[e_k] * mixed)
+// Dispatch: grid = (n_embd / 128, top_k, 2), tg = (128, 1, 1)  (z=0: gate, z=1: up)
+kernel void stq_batched_gu_prep_f32(
+    device const uchar*      experts [[buffer(0)]],
+    device const ExpertDesc* descs   [[buffer(1)]],
+    device const int32_t*    top_ids [[buffer(2)]],
+    device const float*      mixed   [[buffer(3)]],
+    device float*            x_prep  [[buffer(4)]],  // [2, top_k, n_embd]
+    constant BatchedStqParams& p     [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint  tid                        [[thread_index_in_threadgroup]])
+{
+    const uint blk = tgid.x;
+    const uint k   = tgid.y;
+    const uint gu  = tgid.z;  // 0 = gate, 1 = up
+    const uint idx = blk * 128u + tid;
+    if (k >= p.top_k || idx >= p.n_embd) return;
+
+    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+    const ulong suh_off = ed.vec_off + (gu == 0u ? 0ul : 2ul * ulong(p.n_embd + p.n_ff));
+    device const half* suh = (device const half*)(experts + suh_off);
+
+    threadgroup float buf[128];
+    buf[tid] = mixed[idx] * float(suh[idx]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1u; h < 128u; h <<= 1) {
+        const float a = buf[tid];
+        const float b = buf[tid ^ h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf[tid] = (tid & h) ? (b - a) : (a + b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    x_prep[(ulong(gu) * ulong(p.top_k) + ulong(k)) * ulong(p.n_embd) + idx] = buf[tid] * rsqrt(128.0f);
+}
+
+// Batched STQ-PAIR1 Gate & Up inner GEMV across all top_k experts in parallel!
+// Dispatch: grid = (n_ff / 16, top_k, 2), tg = (128, 1, 1)  (z=0: gate, z=1: up)
+kernel void stq_batched_gu_gemv_f32(
+    device const uchar*      experts [[buffer(0)]],
+    device const ExpertDesc* descs   [[buffer(1)]],
+    device const int32_t*    top_ids [[buffer(2)]],
+    device const float*      x_prep  [[buffer(3)]],  // [2, top_k, n_embd]
+    device float*            y_inner [[buffer(4)]],  // [2, top_k, n_ff]
+    constant BatchedStqParams& p     [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint  tid                        [[thread_index_in_threadgroup]])
+{
+    const uint nt = tgid.x;
+    const uint k  = tgid.y;
+    const uint gu = tgid.z;
+    if (k >= p.top_k || nt >= (p.n_ff >> 4)) return;
+
+    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+    const uint rate_n = ed.n_gu;
+    const uint W_words = rate_n >> 1;
+    const PairRow pr = kPairRows[(rate_n - 24u) >> 1];
+    const uint kt_n = p.n_embd >> 4;
+    device const uint* W = (device const uint*)(experts + (gu == 0u ? ed.gate_off : ed.up_off));
+    device const float* xp = x_prep + (ulong(gu) * ulong(p.top_k) + ulong(k)) * ulong(p.n_embd);
+
+    const ulong band_base = ulong(nt >> 1) * ulong(kt_n) * 2ul * ulong(W_words) + ulong(nt & 1u) * ulong(W_words);
+    const ulong kt_stride = 2ul * ulong(W_words);
+
+    const uint t_idx = tid >> 2;
+    const uint j0    = (tid & 3u) << 1;
+    const uint out_r = (t_idx >> 2) + 8u * (j0 >> 2);
+    const uint in0   = (t_idx & 3u) * 2u + ((j0 & 2u) ? 8u : 0u);
+    const uint in1   = in0 + 1u;
+    const int  end_bit = int(((2u * tid + 2u) * rate_n) >> 4);
+
+    float acc = 0.0f;
+    for (uint kt = 0u; kt < kt_n; ++kt) {
+        device const uint* tile = W + band_base + ulong(kt) * kt_stride;
+        const uint cw = read_window16(tile, W_words, end_bit);
+        const half2 w = decode_pair1(cw, pr);
+        acc = fma(float(w.x), xp[kt * 16u + in0], acc);
+        acc = fma(float(w.y), xp[kt * 16u + in1], acc);
+    }
+
+    threadgroup float partial[16][8];
+    partial[out_r][in0 >> 1] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        float sum = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) sum += partial[tid][i];
+        y_inner[(ulong(gu) * ulong(p.top_k) + ulong(k)) * ulong(p.n_ff) + nt * 16u + tid] = sum;
+    }
+}
+
+// Fused post-Hadamard (gate & up) + SwiGLU + pre-Hadamard (down) for all top_k experts in ONE dispatch!
+//   g = H(y_g) * svh_g,  u = H(y_u) * svh_u,  h = silu(g) * u,  h_prep = H(suh_d * h)
+// Dispatch: grid = (n_ff / 128, top_k, 1), tg = (128, 1, 1)
+kernel void stq_batched_swiglu_dprep_f32(
+    device const uchar*      experts [[buffer(0)]],
+    device const ExpertDesc* descs   [[buffer(1)]],
+    device const int32_t*    top_ids [[buffer(2)]],
+    device const float*      y_inner [[buffer(3)]],  // [2, top_k, n_ff]
+    device float*            h_prep  [[buffer(4)]],  // [top_k, n_ff]
+    constant BatchedStqParams& p     [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint  tid                        [[thread_index_in_threadgroup]])
+{
+    const uint blk = tgid.x;
+    const uint k   = tgid.y;
+    const uint idx = blk * 128u + tid;
+    if (k >= p.top_k || idx >= p.n_ff) return;
+
+    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+    device const half* svh_g = (device const half*)(experts + ed.vec_off + 2ul * ulong(p.n_embd));
+    device const half* svh_u = (device const half*)(experts + ed.vec_off + 2ul * ulong(2u * p.n_embd + p.n_ff));
+    device const half* suh_d = (device const half*)(experts + ed.vec_off + 4ul * ulong(p.n_embd + p.n_ff));
+
+    threadgroup float bg[128], bu[128];
+    bg[tid] = y_inner[ulong(k) * ulong(p.n_ff) + idx];
+    bu[tid] = y_inner[(ulong(p.top_k) + ulong(k)) * ulong(p.n_ff) + idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1u; h < 128u; h <<= 1) {
+        const float ag = bg[tid], bbg = bg[tid ^ h];
+        const float au = bu[tid], bbu = bu[tid ^ h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bg[tid] = (tid & h) ? (bbg - ag) : (ag + bbg);
+        bu[tid] = (tid & h) ? (bbu - au) : (au + bbu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(128.0f);
+    const float gv = bg[tid] * inv * float(svh_g[idx]);
+    const float uv = bu[tid] * inv * float(svh_u[idx]);
+    const float hv = (gv / (1.0f + exp(-gv))) * uv;
+
+    // Now pre-Hadamard for down: H(suh_d * hv)
+    bg[tid] = hv * float(suh_d[idx]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1u; h < 128u; h <<= 1) {
+        const float a = bg[tid], b = bg[tid ^ h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bg[tid] = (tid & h) ? (b - a) : (a + b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    h_prep[ulong(k) * ulong(p.n_ff) + idx] = bg[tid] * inv;
+}
+
+// Batched STQ-PAIR1 Down inner GEMV across all top_k experts in parallel!
+// Dispatch: grid = (n_embd / 16, top_k, 1), tg = (128, 1, 1)
+kernel void stq_batched_down_gemv_f32(
+    device const uchar*      experts [[buffer(0)]],
+    device const ExpertDesc* descs   [[buffer(1)]],
+    device const int32_t*    top_ids [[buffer(2)]],
+    device const float*      h_prep  [[buffer(3)]],  // [top_k, n_ff]
+    device float*            d_inner [[buffer(4)]],  // [top_k, n_embd]
+    constant BatchedStqParams& p     [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint  tid                        [[thread_index_in_threadgroup]])
+{
+    const uint nt = tgid.x;
+    const uint k  = tgid.y;
+    if (k >= p.top_k || nt >= (p.n_embd >> 4)) return;
+
+    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+    const uint rate_n = ed.n_dn;
+    const uint W_words = rate_n >> 1;
+    const PairRow pr = kPairRows[(rate_n - 24u) >> 1];
+    const uint kt_n = p.n_ff >> 4;
+    device const uint* W = (device const uint*)(experts + ed.down_off);
+    device const float* hp = h_prep + ulong(k) * ulong(p.n_ff);
+
+    const ulong band_base = ulong(nt >> 1) * ulong(kt_n) * 2ul * ulong(W_words) + ulong(nt & 1u) * ulong(W_words);
+    const ulong kt_stride = 2ul * ulong(W_words);
+
+    const uint t_idx = tid >> 2;
+    const uint j0    = (tid & 3u) << 1;
+    const uint out_r = (t_idx >> 2) + 8u * (j0 >> 2);
+    const uint in0   = (t_idx & 3u) * 2u + ((j0 & 2u) ? 8u : 0u);
+    const uint in1   = in0 + 1u;
+    const int  end_bit = int(((2u * tid + 2u) * rate_n) >> 4);
+
+    float acc = 0.0f;
+    for (uint kt = 0u; kt < kt_n; ++kt) {
+        device const uint* tile = W + band_base + ulong(kt) * kt_stride;
+        const uint cw = read_window16(tile, W_words, end_bit);
+        const half2 w = decode_pair1(cw, pr);
+        acc = fma(float(w.x), hp[kt * 16u + in0], acc);
+        acc = fma(float(w.y), hp[kt * 16u + in1], acc);
+    }
+
+    threadgroup float partial[16][8];
+    partial[out_r][in0 >> 1] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        float sum = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) sum += partial[tid][i];
+        d_inner[ulong(k) * ulong(p.n_embd) + nt * 16u + tid] = sum;
+    }
+}
+
+// Batched post-Hadamard (down) for all top_k experts -> parts[top_k, n_embd]
+// Dispatch: grid = (n_embd / 128, top_k, 1), tg = (128, 1, 1)
+kernel void stq_batched_down_post_f32(
+    device const uchar*      experts [[buffer(0)]],
+    device const ExpertDesc* descs   [[buffer(1)]],
+    device const int32_t*    top_ids [[buffer(2)]],
+    device const float*      d_inner [[buffer(3)]],  // [top_k, n_embd]
+    device float*            parts   [[buffer(4)]],  // [top_k, n_embd]
+    constant BatchedStqParams& p     [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint  tid                        [[thread_index_in_threadgroup]])
+{
+    const uint blk = tgid.x;
+    const uint k   = tgid.y;
+    const uint idx = blk * 128u + tid;
+    if (k >= p.top_k || idx >= p.n_embd) return;
+
+    const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+    device const half* svh_d = (device const half*)(experts + ed.vec_off + 4ul * ulong(p.n_embd + p.n_ff) + 2ul * ulong(p.n_ff));
+
+    threadgroup float buf[128];
+    buf[tid] = d_inner[ulong(k) * ulong(p.n_embd) + idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 1u; h < 128u; h <<= 1) {
+        const float a = buf[tid], b = buf[tid ^ h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf[tid] = (tid & h) ? (b - a) : (a + b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    parts[ulong(k) * ulong(p.n_embd) + idx] = buf[tid] * rsqrt(128.0f) * float(svh_d[idx]);
+}

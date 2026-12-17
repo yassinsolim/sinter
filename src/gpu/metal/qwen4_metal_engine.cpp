@@ -109,6 +109,15 @@ struct RmsNormParams    { uint32_t rows, cols; float eps; };
 struct RopeParams       { uint32_t n_tokens, n_heads, head_dim, rope_dim; float theta; };
 struct GdnDecodeParams  { uint32_t h_k, h_v, S, C; float eps; int32_t gate_act; };
 struct QsaDecodeParams  { uint32_t n_q_heads, n_kv_heads, head_dim, seq_len; float scale; };
+struct ExpertDesc {
+    uint64_t gate_off;
+    uint64_t up_off;
+    uint64_t down_off;
+    uint64_t vec_off;
+    uint32_t n_gu;
+    uint32_t n_dn;
+};
+struct BatchedStqParams { uint32_t n_embd, n_ff, layer_base, top_k; };
 struct SplitParams      { uint32_t n_head, head_dim; };
 struct RouterParams     { uint32_t n_experts, top_k, norm_topk; };
 struct SwigluParams     { uint32_t n; };
@@ -306,9 +315,13 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_moe_combine_   = dev_->get_pipeline("moe_combine_f32");
     p_stq_had_       = dev_->get_pipeline("stq_fwht128_vec_f32");
     p_stq_gemv_      = dev_->get_pipeline("gemv_stq_pair1_f32");
+    p_stq_b_gu_prep_ = dev_->get_pipeline("stq_batched_gu_prep_f32");
+    p_stq_b_gu_gemv_ = dev_->get_pipeline("stq_batched_gu_gemv_f32");
+    p_stq_b_swiglu_  = dev_->get_pipeline("stq_batched_swiglu_dprep_f32");
+    p_stq_b_dn_gemv_ = dev_->get_pipeline("stq_batched_down_gemv_f32");
+    p_stq_b_dn_post_ = dev_->get_pipeline("stq_batched_down_post_f32");
     p_ple_gate_      = dev_->get_pipeline("ple_gate_f32");
     p_ple_norm_conv_ = dev_->get_pipeline("ple_norm_conv_f32");
-
     // 7. Load weight sections into UMA MetalBuffers (using pread to avoid polluting page cache)
     const int fd = ::open(basalt_path.c_str(), O_RDONLY);
     if (fd < 0) { err = "failed to open " + basalt_path; return false; }
@@ -430,6 +443,34 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     buf_exp_hprep_ = dev_->alloc(cfg_.n_ff * sizeof(float));
     buf_exp_d_in_  = dev_->alloc(cfg_.n_embd * sizeof(float));
     buf_exp_parts_ = dev_->alloc(cfg_.n_expert_used * cfg_.n_embd * sizeof(float));
+
+    // Batched Top-K STQ expert scratch + GPU ExpertDesc table [n_layers * n_expert]
+    buf_b_xprep_  = dev_->alloc(2u * cfg_.n_expert_used * cfg_.n_embd * sizeof(float));
+    buf_b_yinner_ = dev_->alloc(2u * cfg_.n_expert_used * cfg_.n_ff * sizeof(float));
+    buf_b_hprep_  = dev_->alloc(cfg_.n_expert_used * cfg_.n_ff * sizeof(float));
+    buf_b_dinner_ = dev_->alloc(cfg_.n_expert_used * cfg_.n_embd * sizeof(float));
+    buf_exp_descs_ = dev_->alloc(size_t(cfg_.n_layers) * cfg_.n_expert * sizeof(ExpertDesc));
+    {
+        auto* descs = static_cast<ExpertDesc*>(buf_exp_descs_.host_ptr());
+        const uint32_t ne = cfg_.n_embd, nf = cfg_.n_ff;
+        const uint64_t vec_bytes = 2ull * (2ull * (ne + nf) + nf + ne);
+        for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            for (uint32_t e = 0; e < cfg_.n_expert; ++e) {
+                const auto& em = experts_[l][e];
+                const uint32_t n_gu = 24u + 2u * (em.gu_type - 192u);
+                const uint32_t n_dn = 24u + 2u * (em.d_type  - 192u);
+                const uint64_t gu_bytes = (uint64_t(ne) * nf * n_gu) / 128ull;
+                ExpertDesc d;
+                d.gate_off = em.offset;
+                d.up_off   = em.offset + gu_bytes;
+                d.down_off = em.offset + 2ull * gu_bytes;
+                d.vec_off  = em.offset + em.bytes - vec_bytes;
+                d.n_gu     = n_gu;
+                d.n_dn     = n_dn;
+                descs[size_t(l) * cfg_.n_expert + e] = d;
+            }
+        }
+    }
 
     buf_ple_emb_   = dev_->alloc(cfg_.n_embd * sizeof(float));
     buf_ple_key_   = dev_->alloc(hc_dim * sizeof(float));
@@ -624,14 +665,16 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
     const uint32_t C = (2u * cfg_.ssm_k_heads + cfg_.ssm_v_heads) * cfg_.ssm_state_size;
     const uint32_t hc_dim = cfg_.hc * cfg_.n_embd;
     HcParams hp{cfg_.n_embd, cfg_.hc, cfg_.hc_lr, cfg_.rms_eps};
-
+    // Start command buffer 1 (Layer 0) while SSD PLE read is in-flight!
+    stream_->begin();
     uint32_t gdn_idx = 0, qsa_idx = 0;
     for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
         const std::string pfx = "blk." + std::to_string(l) + ".";
         const bool is_qsa = (l % cfg_.qsa_interval) == (cfg_.qsa_interval - 1u);
 
-        // Before Layer 1: collect SSD PLE rows, dequant IQ4_NL -> buf_ple_emb_, run PLE residual update
+        // Before Layer 1: flush Layer 0, collect SSD PLE rows -> buf_ple_emb_, then keep layers 1..39 + head in ONE encoder!
         if (l == 1) {
+            stream_->commit_and_wait();
             std::string perr;
             ple_reader_.collect(ple_ticket, perr);
             auto* pe = static_cast<float*>(buf_ple_emb_.host_ptr());
@@ -659,10 +702,7 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
                                {&ple_hist_, 0, 5}},
                               {{&hp, sizeof(hp), 6}});
             stream_->memory_barrier();
-        } else {
-            stream_->begin();
         }
-
         // ---- Half 1: Attention / GDN mixer ----
         run_hc_read(pfx + "hc_attn_", /*compute_inject=*/true, buf_inj_);
 
@@ -790,15 +830,34 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
         stream_->memory_barrier();
         run_i8_gemv(pfx + "ffn_down_shexp.weight", buf_sh_h_, buf_sh_out_);
 
-        // Sync to read top-8 expert IDs on host (UMA: zero-copy read directly from buf_top_ids_)
-        stream_->commit_and_wait();
-        const auto* top_ids = static_cast<const int32_t*>(buf_top_ids_.host_ptr());
+        // GPU-indexed Batched Top-8 STQ-PAIR1 experts in 5 parallel dispatches (zero CPU-GPU sync!)
+        BatchedStqParams bsp{cfg_.n_embd, cfg_.n_ff, l * cfg_.n_expert, cfg_.n_expert_used};
+        stream_->dispatch(p_stq_b_gu_prep_, {cfg_.n_embd / 128u, cfg_.n_expert_used, 2u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
+                           {&buf_mixed_, 0, 3}, {&buf_b_xprep_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_gu_gemv_, {cfg_.n_ff / 16u, cfg_.n_expert_used, 2u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
+                           {&buf_b_xprep_, 0, 3}, {&buf_b_yinner_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_swiglu_, {cfg_.n_ff / 128u, cfg_.n_expert_used, 1u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
+                           {&buf_b_yinner_, 0, 3}, {&buf_b_hprep_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_dn_gemv_, {cfg_.n_embd / 16u, cfg_.n_expert_used, 1u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
+                           {&buf_b_hprep_, 0, 3}, {&buf_b_dinner_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_stq_b_dn_post_, {cfg_.n_embd / 128u, cfg_.n_expert_used, 1u}, {128, 1, 1},
+                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
+                           {&buf_b_dinner_, 0, 3}, {&buf_exp_parts_, 0, 4}},
+                          {{&bsp, sizeof(bsp), 5}});
+        stream_->memory_barrier();
 
-        // Dispatch all 8 selected STQ-PAIR1 experts + combine + HC residual write in 1 command buffer
-        stream_->begin();
-        for (uint32_t k = 0; k < cfg_.n_expert_used; ++k) {
-            run_stq_expert(l, uint32_t(top_ids[k]), k);
-        }
         MoeCombineParams mcp{cfg_.n_embd, cfg_.n_expert_used};
         stream_->dispatch(p_moe_combine_, {(cfg_.n_embd + 127u) / 128u, 1, 1}, {128, 1, 1},
                           {{&buf_exp_parts_, 0, 0}, {&buf_top_w_, 0, 1},
@@ -808,13 +867,15 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
         stream_->dispatch(p_hc_write_, {(hc_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
                           {{&buf_R_, 0, 0}, {&buf_bo_, 0, 1}, {&buf_inj2_, 0, 2}},
                           {{&hp, sizeof(hp), 3}});
-        stream_->commit_and_wait();
+        stream_->memory_barrier();
     }
 
-    if (!compute_logits) return -1;
+    if (!compute_logits) {
+        stream_->commit_and_wait();
+        return -1;
+    }
 
-    // 3. Final output_hc mix + head_i8 (248320 x 2048 INT8 GEMV)
-    stream_->begin();
+    // 3. Final output_hc mix + head_i8 (248320 x 2048 INT8 GEMV) in the SAME command buffer!
     run_hc_read("output_hc_", /*compute_inject=*/false, buf_inj_);
     GemvParams head_p{cfg_.vocab_size, cfg_.n_embd, 1.0f};
     stream_->dispatch(p_gemv_i8_, {(cfg_.vocab_size + 3u) / 4u, 1, 1}, {128, 1, 1},

@@ -121,7 +121,6 @@ private:
     void run_fp8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
     void run_stq_expert(uint32_t layer, uint32_t expert_id, uint32_t slot);
     void embed_token_q8_0(int32_t token, float* dst_2048);
-
     Qwen4MetalConfig cfg_;
     basalt::core::ModelFile mf_;
     basalt::program::Tokenizer tok_;
@@ -138,6 +137,7 @@ private:
     MetalPipeline p_qsa_split_, p_rmsnorm_, p_rope_tab_, p_kv_append_fp4_, p_qsa_attn_fp4_;
     MetalPipeline p_moe_router_, p_swiglu_, p_moe_combine_;
     MetalPipeline p_stq_had_, p_stq_gemv_;
+    MetalPipeline p_stq_b_gu_prep_, p_stq_b_gu_gemv_, p_stq_b_swiglu_, p_stq_b_dn_gemv_, p_stq_b_dn_post_;
     MetalPipeline p_ple_gate_, p_ple_norm_conv_;
 
     // Weight sections in UMA MetalBuffers
@@ -146,6 +146,7 @@ private:
     MetalBuffer buf_hc_fp8_;     // 337 MiB
     MetalBuffer buf_head_i8_;    // 486 MiB
     MetalBuffer buf_experts_;    // 10.46 GiB (STQ 2.75 bpw)
+    MetalBuffer buf_exp_descs_;  // [n_layers * n_expert] ExpertDesc GPU table
 
     // token_embd.weight kept in host memory (515 MiB Q8_0) for O(1) CPU row lookup
     std::vector<uint8_t> token_embd_q8_0_;
@@ -177,6 +178,7 @@ private:
     MetalBuffer buf_sh_gate_, buf_sh_up_, buf_sh_h_, buf_sh_out_, buf_sh_scalar_;
     MetalBuffer buf_exp_xprep_, buf_exp_g_in_, buf_exp_u_in_, buf_exp_g_, buf_exp_u_, buf_exp_h_;
     MetalBuffer buf_exp_hprep_, buf_exp_d_in_, buf_exp_parts_;
+    MetalBuffer buf_b_xprep_, buf_b_yinner_, buf_b_hprep_, buf_b_dinner_;
     MetalBuffer buf_ple_emb_, buf_ple_key_, buf_ple_val_, buf_ple_gate_;
     MetalBuffer buf_logits_;
 };
