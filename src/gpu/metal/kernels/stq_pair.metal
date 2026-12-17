@@ -418,3 +418,227 @@ kernel void stq_batched_down_post_f32(
     }
     parts[ulong(k) * ulong(p.n_embd) + idx] = buf[tid] * rsqrt(128.0f) * float(svh_d[idx]);
 }
+
+// =============================================================================
+// Expert-Grouped Batched STQ-PAIR1 Prefill (eliminates redundant weight reads!)
+// =============================================================================
+// For a chunk of T tokens (T <= 64, total_slots = T * top_k <= 512):
+//   1. stq_group_slots_f32 (1 TG, 256 threads): counts slots per expert e in [0, 512),
+//      partitions each expert's slots into groups of up to 4 slots, and writes:
+//        - grp_expert[g] : expert id
+//        - grp_count[g]  : 1..4 slots in this group
+//        - grp_slots[g*4 + 0..3] : original slot indices [0..total_slots-1]
+//        - n_groups[0]   : total number of groups (typically 30-50% fewer than total_slots!)
+//   2. stq_grouped_gu_gemm_f32: dispatches grid = (n_ff / 16, total_slots, 2) with early-exit
+//      when g >= n_groups[0], decoding each 16x16 STQ tile ONCE and multiplying by up to 4
+//      x_prep vectors in registers!
+//   3. stq_grouped_down_gemm_f32: same for down projection (grid = (n_embd / 16, total_slots, 1)).
+
+struct GroupSlotsParams {
+    uint total_slots;  // T * top_k (<= 512)
+    uint n_expert;     // 512
+};
+
+kernel void stq_group_slots_f32(
+    device const int32_t*      top_ids    [[buffer(0)]],  // [total_slots]
+    device uint*               grp_expert [[buffer(1)]],  // [total_slots]
+    device uint*               grp_count  [[buffer(2)]],  // [total_slots]
+    device uint*               grp_slots  [[buffer(3)]],  // [total_slots * 4]
+    device uint*               n_groups   [[buffer(4)]],  // [1]
+    constant GroupSlotsParams& p          [[buffer(5)]],
+    uint tid                              [[thread_index_in_threadgroup]])
+{
+    if (tid != 0u) return;
+    // 512 experts, <= 1024 slots (T <= 128): O(N) counting sort in threadgroup memory!
+    threadgroup int head[512];
+    threadgroup int next_s[1024];
+    for (uint e = 0u; e < p.n_expert; ++e) head[e] = -1;
+    for (uint s = 0u; s < p.total_slots; ++s) {
+        const uint e = uint(top_ids[s]);
+        next_s[s] = head[e];
+        head[e] = int(s);
+    }
+    uint g = 0u;
+    for (uint e = 0u; e < p.n_expert; ++e) {
+        int cur = head[e];
+        while (cur >= 0) {
+            uint cnt = 0u;
+            while (cur >= 0 && cnt < 4u) {
+                grp_slots[g * 4u + cnt] = uint(cur);
+                cur = next_s[cur];
+                ++cnt;
+            }
+            grp_expert[g] = e;
+            grp_count[g]  = cnt;
+            ++g;
+        }
+    }
+    n_groups[0] = g;
+}
+
+// Grouped STQ-PAIR1 Gate & Up GEMM: decodes each 16x16 STQ weight tile ONCE across 1..4 slots!
+// Dispatch: grid = (n_ff / 16, total_slots, 2), tg = (128, 1, 1)
+kernel void stq_grouped_gu_gemm_f32(
+    device const uchar*      experts    [[buffer(0)]],
+    device const ExpertDesc* descs      [[buffer(1)]],
+    device const uint*       grp_expert [[buffer(2)]],
+    device const uint*       grp_count  [[buffer(3)]],
+    device const uint*       grp_slots  [[buffer(4)]],
+    device const uint*       n_groups   [[buffer(5)]],
+    device const float*      x_prep     [[buffer(6)]],  // [2, total_slots, n_embd]
+    device float*            y_inner    [[buffer(7)]],  // [2, total_slots, n_ff]
+    constant BatchedStqParams& p        [[buffer(8)]],
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint  tid                           [[thread_index_in_threadgroup]])
+{
+    const uint nt = tgid.x;
+    const uint g  = tgid.y;
+    const uint gu = tgid.z;
+    if (g >= n_groups[0] || nt >= (p.n_ff >> 4)) return;
+
+    const uint total = p.n_tokens * p.top_k;
+    const uint e     = grp_expert[g];
+    const uint cnt   = grp_count[g];
+    const uint s0    = grp_slots[g * 4u + 0u];
+    const uint s1    = (cnt > 1u) ? grp_slots[g * 4u + 1u] : s0;
+    const uint s2    = (cnt > 2u) ? grp_slots[g * 4u + 2u] : s0;
+    const uint s3    = (cnt > 3u) ? grp_slots[g * 4u + 3u] : s0;
+
+    const ExpertDesc ed = descs[p.layer_base + e];
+    const uint rate_n   = ed.n_gu;
+    const uint W_words  = rate_n >> 1;
+    const PairRow pr    = kPairRows[(rate_n - 24u) >> 1];
+    const uint kt_n     = p.n_embd >> 4;
+    device const uint* W = (device const uint*)(experts + (gu == 0u ? ed.gate_off : ed.up_off));
+    const ulong gu_off   = ulong(gu) * ulong(total);
+    device const float* xp0 = x_prep + (gu_off + ulong(s0)) * ulong(p.n_embd);
+    device const float* xp1 = x_prep + (gu_off + ulong(s1)) * ulong(p.n_embd);
+    device const float* xp2 = x_prep + (gu_off + ulong(s2)) * ulong(p.n_embd);
+    device const float* xp3 = x_prep + (gu_off + ulong(s3)) * ulong(p.n_embd);
+
+    const ulong band_base = ulong(nt >> 1) * ulong(kt_n) * 2ul * ulong(W_words) + ulong(nt & 1u) * ulong(W_words);
+    const ulong kt_stride = 2ul * ulong(W_words);
+
+    const uint t_idx = tid >> 2;
+    const uint j0    = (tid & 3u) << 1;
+    const uint out_r = (t_idx >> 2) + 8u * (j0 >> 2);
+    const uint in0   = (t_idx & 3u) * 2u + ((j0 & 2u) ? 8u : 0u);
+    const uint in1   = in0 + 1u;
+    const int  end_bit = int(((2u * tid + 2u) * rate_n) >> 4);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint kt = 0u; kt < kt_n; ++kt) {
+        device const uint* tile = W + band_base + ulong(kt) * kt_stride;
+        const uint cw = read_window16(tile, W_words, end_bit);
+        const half2 w = decode_pair1(cw, pr);
+        const float wx = float(w.x), wy = float(w.y);
+        const uint k0 = kt * 16u + in0;
+        const uint k1 = kt * 16u + in1;
+        a0 = fma(wx, xp0[k0], a0); a0 = fma(wy, xp0[k1], a0);
+        if (cnt > 1u) { a1 = fma(wx, xp1[k0], a1); a1 = fma(wy, xp1[k1], a1); }
+        if (cnt > 2u) { a2 = fma(wx, xp2[k0], a2); a2 = fma(wy, xp2[k1], a2); }
+        if (cnt > 3u) { a3 = fma(wx, xp3[k0], a3); a3 = fma(wy, xp3[k1], a3); }
+    }
+
+    threadgroup float p0[16][8], p1[16][8], p2[16][8], p3[16][8];
+    p0[out_r][in0 >> 1] = a0;
+    if (cnt > 1u) p1[out_r][in0 >> 1] = a1;
+    if (cnt > 2u) p2[out_r][in0 >> 1] = a2;
+    if (cnt > 3u) p3[out_r][in0 >> 1] = a3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            r0 += p0[tid][i];
+            if (cnt > 1u) r1 += p1[tid][i];
+            if (cnt > 2u) r2 += p2[tid][i];
+            if (cnt > 3u) r3 += p3[tid][i];
+        }
+        y_inner[(gu_off + ulong(s0)) * ulong(p.n_ff) + nt * 16u + tid] = r0;
+        if (cnt > 1u) y_inner[(gu_off + ulong(s1)) * ulong(p.n_ff) + nt * 16u + tid] = r1;
+        if (cnt > 2u) y_inner[(gu_off + ulong(s2)) * ulong(p.n_ff) + nt * 16u + tid] = r2;
+        if (cnt > 3u) y_inner[(gu_off + ulong(s3)) * ulong(p.n_ff) + nt * 16u + tid] = r3;
+    }
+}
+
+// Grouped STQ-PAIR1 Down GEMM: decodes each 16x16 STQ weight tile ONCE across 1..4 slots!
+// Dispatch: grid = (n_embd / 16, total_slots, 1), tg = (128, 1, 1)
+kernel void stq_grouped_down_gemm_f32(
+    device const uchar*      experts    [[buffer(0)]],
+    device const ExpertDesc* descs      [[buffer(1)]],
+    device const uint*       grp_expert [[buffer(2)]],
+    device const uint*       grp_count  [[buffer(3)]],
+    device const uint*       grp_slots  [[buffer(4)]],
+    device const uint*       n_groups   [[buffer(5)]],
+    device const float*      h_prep     [[buffer(6)]],  // [total_slots, n_ff]
+    device float*            d_inner    [[buffer(7)]],  // [total_slots, n_embd]
+    constant BatchedStqParams& p        [[buffer(8)]],
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint  tid                           [[thread_index_in_threadgroup]])
+{
+    const uint nt = tgid.x;
+    const uint g  = tgid.y;
+    if (g >= n_groups[0] || nt >= (p.n_embd >> 4)) return;
+
+    const uint e   = grp_expert[g];
+    const uint cnt = grp_count[g];
+    const uint s0  = grp_slots[g * 4u + 0u];
+    const uint s1  = (cnt > 1u) ? grp_slots[g * 4u + 1u] : s0;
+    const uint s2  = (cnt > 2u) ? grp_slots[g * 4u + 2u] : s0;
+    const uint s3  = (cnt > 3u) ? grp_slots[g * 4u + 3u] : s0;
+
+    const ExpertDesc ed = descs[p.layer_base + e];
+    const uint rate_n   = ed.n_dn;
+    const uint W_words  = rate_n >> 1;
+    const PairRow pr    = kPairRows[(rate_n - 24u) >> 1];
+    const uint kt_n     = p.n_ff >> 4;
+    device const uint* W = (device const uint*)(experts + ed.down_off);
+    device const float* hp0 = h_prep + ulong(s0) * ulong(p.n_ff);
+    device const float* hp1 = h_prep + ulong(s1) * ulong(p.n_ff);
+    device const float* hp2 = h_prep + ulong(s2) * ulong(p.n_ff);
+    device const float* hp3 = h_prep + ulong(s3) * ulong(p.n_ff);
+
+    const ulong band_base = ulong(nt >> 1) * ulong(kt_n) * 2ul * ulong(W_words) + ulong(nt & 1u) * ulong(W_words);
+    const ulong kt_stride = 2ul * ulong(W_words);
+
+    const uint t_idx = tid >> 2;
+    const uint j0    = (tid & 3u) << 1;
+    const uint out_r = (t_idx >> 2) + 8u * (j0 >> 2);
+    const uint in0   = (t_idx & 3u) * 2u + ((j0 & 2u) ? 8u : 0u);
+    const uint in1   = in0 + 1u;
+    const int  end_bit = int(((2u * tid + 2u) * rate_n) >> 4);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint kt = 0u; kt < kt_n; ++kt) {
+        device const uint* tile = W + band_base + ulong(kt) * kt_stride;
+        const uint cw = read_window16(tile, W_words, end_bit);
+        const half2 w = decode_pair1(cw, pr);
+        const float wx = float(w.x), wy = float(w.y);
+        const uint k0 = kt * 16u + in0;
+        const uint k1 = kt * 16u + in1;
+        a0 = fma(wx, hp0[k0], a0); a0 = fma(wy, hp0[k1], a0);
+        if (cnt > 1u) { a1 = fma(wx, hp1[k0], a1); a1 = fma(wy, hp1[k1], a1); }
+        if (cnt > 2u) { a2 = fma(wx, hp2[k0], a2); a2 = fma(wy, hp2[k1], a2); }
+        if (cnt > 3u) { a3 = fma(wx, hp3[k0], a3); a3 = fma(wy, hp3[k1], a3); }
+    }
+
+    threadgroup float p0[16][8], p1[16][8], p2[16][8], p3[16][8];
+    p0[out_r][in0 >> 1] = a0;
+    if (cnt > 1u) p1[out_r][in0 >> 1] = a1;
+    if (cnt > 2u) p2[out_r][in0 >> 1] = a2;
+    if (cnt > 3u) p3[out_r][in0 >> 1] = a3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            r0 += p0[tid][i];
+            if (cnt > 1u) r1 += p1[tid][i];
+            if (cnt > 2u) r2 += p2[tid][i];
+            if (cnt > 3u) r3 += p3[tid][i];
+        }
+        d_inner[ulong(s0) * ulong(p.n_embd) + nt * 16u + tid] = r0;
+        if (cnt > 1u) d_inner[ulong(s1) * ulong(p.n_embd) + nt * 16u + tid] = r1;
+        if (cnt > 2u) d_inner[ulong(s2) * ulong(p.n_embd) + nt * 16u + tid] = r2;
+        if (cnt > 3u) d_inner[ulong(s3) * ulong(p.n_embd) + nt * 16u + tid] = r3;
+    }
+}

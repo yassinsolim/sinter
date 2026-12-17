@@ -70,6 +70,9 @@ struct SamplingParams {
 /// Callback invoked for each generated token's UTF-8 piece. Return false to abort generation early.
 using TokenCallback = std::function<bool(const std::string& token_text, int32_t token_id)>;
 
+/// Optional callback polled between prefill chunks. Return true to abort prefill immediately.
+using CancelCallback = std::function<bool()>;
+
 /// Sample one token ID from FP32 logits[vocab_size] according to SamplingParams.
 int32_t sample_logits(const float* logits, uint32_t vocab_size, const SamplingParams& sp, uint64_t& rng_state);
 
@@ -78,6 +81,7 @@ struct Qwen4MetalStats {
     double prefill_s = 0.0;
     double decode_s = 0.0;
     uint32_t prompt_tokens = 0;
+    uint32_t cached_tokens = 0;
     uint32_t gen_tokens = 0;
     uint32_t spec_rounds = 0;
     uint32_t spec_accepted = 0;
@@ -124,8 +128,8 @@ public:
                   std::string& output_text,
                   Qwen4MetalStats& stats,
                   std::string& err,
-                  const TokenCallback& on_token = nullptr);
-
+                  const TokenCallback& on_token = nullptr,
+                  const CancelCallback& is_cancelled = nullptr);
     /// Legacy greedy overload for CLI convenience.
     bool generate(const std::string& prompt,
                   uint32_t max_tokens,
@@ -164,7 +168,7 @@ private:
         uint32_t d_type = 0;
     };
 
-    static constexpr uint32_t kMaxPrefillChunk = 64;
+    static constexpr uint32_t kMaxPrefillChunk = 128;
 
     void run_hc_read(const std::string& prefix, bool compute_inject, MetalBuffer& inj_out);
     void run_i8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
@@ -194,6 +198,7 @@ private:
     MetalPipeline p_moe_router_, p_swiglu_, p_moe_combine_;
     MetalPipeline p_stq_had_, p_stq_gemv_;
     MetalPipeline p_stq_b_gu_prep_, p_stq_b_gu_gemv_, p_stq_b_swiglu_, p_stq_b_dn_gemv_, p_stq_b_dn_post_;
+    MetalPipeline p_stq_group_slots_, p_stq_grp_gu_gemm_, p_stq_grp_dn_gemm_;
     MetalPipeline p_ple_gate_, p_ple_norm_conv_;
     // Batched NAX prefill pipelines
     MetalPipeline p_quant_i8_rows_, p_gemm_nax_i8_, p_gemm_i8_batch_, p_gemm_fp8_batch_, p_gemm_bf16_batch_;
@@ -256,6 +261,7 @@ private:
     MetalBuffer pbuf_router_logits_, pbuf_top_ids_, pbuf_top_w_;
     MetalBuffer pbuf_sh_gate_, pbuf_sh_up_, pbuf_sh_h_, pbuf_sh_out_, pbuf_sh_scalar_;
     MetalBuffer pbuf_b_xprep_, pbuf_b_yinner_, pbuf_b_hprep_, pbuf_b_dinner_, pbuf_exp_parts_;
+    MetalBuffer pbuf_grp_expert_, pbuf_grp_count_, pbuf_grp_slots_, pbuf_n_groups_;
     MetalBuffer pbuf_ple_emb_, pbuf_ple_key_, pbuf_ple_val_, pbuf_ple_gate_;
 
     // DFlash2 5-layer speculative drafter (block=8, targets=[19,23,27,31,35], 524 MiB)
@@ -280,6 +286,21 @@ private:
     std::vector<uint8_t> snap_qsa_tail_;
     std::vector<uint8_t> snap_qsa_dead_;
     std::vector<uint8_t> snap_ple_hist_;
+
+    // Multi-turn prompt prefix cache (checkpoints recurrent state at prompt end & every ~512 tokens)
+    struct PrefixCheckpoint {
+        uint32_t n_tokens = 0;
+        std::vector<uint8_t> gdn_state;
+        std::vector<uint8_t> gdn_conv;
+        std::vector<uint8_t> qsa_tail;
+        std::vector<uint8_t> qsa_dead;
+        std::vector<uint8_t> ple_hist;
+    };
+    std::vector<int32_t> cached_tokens_;
+    std::vector<PrefixCheckpoint> prefix_checkpoints_;
+    void save_prefix_checkpoint(uint32_t n_tokens);
+    void restore_prefix_checkpoint(const PrefixCheckpoint& cp);
+    void clear_prefix_cache();
 
     void df2_commit_taps(uint32_t T, uint32_t pos0);
     void df2_draft_block(int32_t anchor, uint32_t pos0, int32_t out_drafts[7]);

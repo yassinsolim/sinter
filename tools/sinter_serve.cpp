@@ -12,9 +12,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -105,6 +105,19 @@ bool send_all(int fd, const void* data, size_t n) {
         sent += size_t(w);
     }
     return true;
+}
+
+bool client_disconnected(int fd) {
+    pollfd pfd{fd, POLLIN | POLLHUP | POLLERR, 0};
+    const int rc = ::poll(&pfd, 1, 0);
+    if (rc <= 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b;
+        const ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+    }
+    return false;
 }
 
 void send_http(int fd, int code, const char* status, const char* ctype, const std::string& body) {
@@ -451,14 +464,17 @@ int main(int argc, char** argv) {
     if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         std::perror("bind");
         ::close(sfd);
+        g_stop.store(true);
+        if (reaper.joinable()) reaper.join();
         return 1;
     }
     if (::listen(sfd, 16) != 0) {
         std::perror("listen");
         ::close(sfd);
+        g_stop.store(true);
+        if (reaper.joinable()) reaper.join();
         return 1;
     }
-
     std::fprintf(stderr, "[sinter-serve] Listening on http://%s:%d (model=%s, ctx=%u, idle=%us, unloaded)\n",
                  host.c_str(), port, st.alias.c_str(), st.max_seq, st.idle_seconds);
 
@@ -473,12 +489,12 @@ int main(int argc, char** argv) {
         if (cfd < 0) continue;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
+        try {
         std::string method, path, body;
         if (!read_http_request(cfd, method, path, body)) {
             ::close(cfd);
             continue;
         }
-
         if (method == "GET" && path == "/health") {
             std::lock_guard<std::mutex> lk(st.mu);
             send_http(cfd, 200, "OK", "application/json",
@@ -578,10 +594,16 @@ int main(int argc, char** argv) {
                     const std::string sk = ck.str();
                     return send_all(cfd, sk.data(), sk.size());
                 };
-
-                st.engine.generate(prompt, max_tokens, sp, out_text, stats, lerr, on_tok);
+                auto is_cancelled = [&]() -> bool { return g_stop.load() || client_disconnected(cfd); };
+                st.engine.generate(prompt, max_tokens, sp, out_text, stats, lerr, on_tok, is_cancelled);
                 st.last_used = std::chrono::steady_clock::now();
-
+                std::fprintf(stderr, "[sinter-serve] SSE prompt=%u (cached=%u, %.2fs, %.1f tok/s) | gen=%u (%.2fs, %.1f tok/s) | %s\n",
+                             stats.prompt_tokens, stats.cached_tokens, stats.prefill_s,
+                             stats.prefill_s > 0 ? double(stats.prompt_tokens - stats.cached_tokens) / stats.prefill_s : 0.0,
+                             stats.gen_tokens, stats.decode_s,
+                             (stats.decode_s > 0 && stats.gen_tokens > 1) ? double(stats.gen_tokens - 1) / stats.decode_s : 0.0,
+                             stats.finish_reason.c_str());
+                if (stats.finish_reason == "cancelled") { ::close(cfd); continue; }
                 std::string finish = stats.finish_reason;
                 if (!tool_buf.empty()) {
                     std::string r_tmp, c_tmp;
@@ -659,9 +681,17 @@ int main(int argc, char** argv) {
         } else {
             send_http(cfd, 404, "Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
         }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[sinter-serve] Request exception: %s\n", ex.what());
+            send_http(cfd, 500, "Internal Server Error", "application/json",
+                      "{\"error\":{\"message\":\"" + json_escape(ex.what()) + "\"}}");
+        } catch (...) {
+            std::fprintf(stderr, "[sinter-serve] Unknown request exception\n");
+            send_http(cfd, 500, "Internal Server Error", "application/json",
+                      "{\"error\":{\"message\":\"internal error\"}}");
+        }
         ::close(cfd);
     }
-
     ::close(sfd);
     reaper.join();
     st.unload_now();

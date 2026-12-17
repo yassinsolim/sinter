@@ -28,21 +28,21 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (12.84 GiB base / 13.37 GiB with
 
 | Metric | Measured Result | Notes |
 |---|---|---|
-| **Cold model load** | **2.89 – 4.57 s** | Reads pack into Metal shared unified buffers (`F_NOCACHE`) |
+| **Cold model load** | **2.67 – 4.57 s** | Reads pack into Metal shared unified buffers (`F_NOCACHE`) |
 | **Idle daemon RSS** | **~16 MiB** | After `--sleep-idle-seconds` or `POST /models/unload` |
-| **Active Metal GPU alloc** | **12.84 GiB** (base) / **13.37 GiB** (+DFlash2) | Fits comfortably in 24 GB MacBook Pro without swap thrashing |
-| **Batched Prefill (M5 NAX)** | **66.3 tok/s** | 347-token prompt, `kMaxPrefillChunk = 64` |
-| **Autoregressive Decode** | **21.4 – 24.1 tok/s** | Default 1-token path, exact greedy & sampled output |
+| **Active Metal GPU alloc** | **12.88 GiB** (default) / **13.37 GiB** (`SINTER_SPECULATIVE=1`) | DFlash2 weights (524 MiB) only loaded when opt-in; safe on 24 GB MacBook Pro |
+| **Batched Prefill (M5 NAX + Grouped STQ)** | **108.4 tok/s** | 1,953-token prompt, `kMaxPrefillChunk = 128`, 4-slot expert-grouped STQ GEMM |
+| **Warm Multi-Turn Prefix Cache** | **~1.9 s / turn** (`>7,000 tok/s` effective) | Checkpoints GDN + QSA + PLE recurrent state across turns (512-token stride + prompt end) |
+| **Autoregressive Decode** | **19.6 – 24.1 tok/s** | Default 1-token path, exact greedy & sampled output |
 | **DFlash2 Speculative Decode** | **15.3 tok/s** (short) / up to **5.50 avg accept** (long ctx) | Opt-in (`SINTER_SPECULATIVE=1`), exact float-activation verification matching `step()` bit-for-bit |
 | **Direct-SSD PLE Latency** | **~0.25 ms / token** | Overlapped with embedding + Layer 0 on NVMe |
 
-### Comparison vs `llama.cpp` on the same 24 GB M5 Mac
+### Comparison vs `llama.cpp` on the same 24 GB M5 Mac (1,953-token prompt)
 
-| Engine | Model Quant | Active Memory | Idle Memory | Decode Speed | Notes |
+| Engine | Model Quant | Active Memory | Cold Prefill | Warm Turn (Prefix Cache) | Decode Speed |
 |---|---|---|---|---|---|
-| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.8 – 13.4 GiB** | **~16 MiB** (auto-unload) | **21 – 24 tok/s** | PLE stays on SSD; zero swap pressure; full 131K ctx |
-| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~18–20 GiB + swap | ~10 MiB (router mode) | ~9.8 tok/s (cold/swap) | Fits tightly on 24 GB UMA with Q4 KV cache |
-
+| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.88 GiB** | **108.4 tok/s** (18.0 s) | **1.92 s** (32 tok reply) | **19.6 – 24.1 tok/s** |
+| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~16.0 GiB + swap | 46.8 tok/s (45.3 s) | 2.50 s (16 tok reply) | 4.9 – 7.4 tok/s |
 > **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the exact FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and per-query sparse QSA selection beyond 2051 tokens so speculative greedy output matches standard `step()` token-for-token (verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than 1-token decode (`15.3` vs `24.1 tok/s`) on short general prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
 
 ---

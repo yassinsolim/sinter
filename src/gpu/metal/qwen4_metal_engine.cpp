@@ -109,6 +109,7 @@ struct MoeCombineBatchParams { uint32_t T, n_embd, k; };
 struct SplitParams           { uint32_t n_head, head_dim; };
 struct RouterParams          { uint32_t n_experts, top_k, norm_topk; };
 struct SwigluParams          { uint32_t n; };
+struct GroupSlotsParams { uint32_t total_slots, n_expert; };
 struct MoeCombineParams      { uint32_t n_embd, k; };
 struct StqHadParams          { uint32_t n, mode; };
 struct StqGemvParams    { uint32_t n_in, n_out, rate_n, row_idx; };
@@ -231,6 +232,7 @@ void Qwen4MetalEngine::unload() {
     qsa_idx_dead_.clear();
     qsa_idx_pooled_.clear();
     ple_hist_ = {};
+    clear_prefix_cache();
     buf_df2_ = {};
     df2_k_ring_.clear();
     df2_v_ring_.clear();
@@ -413,6 +415,9 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_stq_b_swiglu_  = dev_->get_pipeline("stq_batched_swiglu_dprep_f32");
     p_stq_b_dn_gemv_ = dev_->get_pipeline("stq_batched_down_gemv_f32");
     p_stq_b_dn_post_ = dev_->get_pipeline("stq_batched_down_post_f32");
+    p_stq_group_slots_ = dev_->get_pipeline("stq_group_slots_f32");
+    p_stq_grp_gu_gemm_ = dev_->get_pipeline("stq_grouped_gu_gemm_f32");
+    p_stq_grp_dn_gemm_ = dev_->get_pipeline("stq_grouped_down_gemm_f32");
     p_quant_i8_rows_   = dev_->get_pipeline("quantize_f32_to_i8_rows");
     p_gemm_nax_i8_     = dev_->get_pipeline("gemm_nax_i8_nt");
     p_gemm_i8_batch_   = dev_->get_pipeline("gemm_i8_batch_f32");
@@ -652,14 +657,29 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     pbuf_b_hprep_   = dev_->alloc(size_t(max_slots) * cfg_.n_ff * sizeof(float));
     pbuf_b_dinner_  = dev_->alloc(size_t(max_slots) * cfg_.n_embd * sizeof(float));
     pbuf_exp_parts_ = dev_->alloc(size_t(max_slots) * cfg_.n_embd * sizeof(float));
+    pbuf_grp_expert_ = dev_->alloc(size_t(max_slots) * sizeof(uint32_t));
+    pbuf_grp_count_  = dev_->alloc(size_t(max_slots) * sizeof(uint32_t));
+    pbuf_grp_slots_  = dev_->alloc(size_t(max_slots) * 4u * sizeof(uint32_t));
+    pbuf_n_groups_   = dev_->alloc(sizeof(uint32_t));
 
     pbuf_ple_emb_   = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
     pbuf_ple_key_   = dev_->alloc(size_t(Tmax) * hc_dim * sizeof(float));
     pbuf_ple_val_   = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
     pbuf_ple_gate_  = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
 
-    // 13. Load optional DFlash2 5-layer speculative drafter (524 MiB) if present in pack
-    if (const auto* df2_meta = mf_.meta().get("dflash2")) {
+    // 13. Load optional DFlash2 5-layer speculative drafter (524 MiB) ONLY when SINTER_SPECULATIVE=1
+    //     or SINTER_LOAD_DFLASH2=1 to keep Metal GPU memory well below the 24 GB UMA threshold!
+    bool want_df2 = false;
+    if (const char* env = std::getenv("SINTER_SPECULATIVE")) {
+        if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0) {
+            want_df2 = true;
+            use_speculative_ = true;
+        }
+    }
+    if (const char* env = std::getenv("SINTER_LOAD_DFLASH2")) {
+        if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0) want_df2 = true;
+    }
+    if (want_df2) if (const auto* df2_meta = mf_.meta().get("dflash2")) {
         const auto r_df2 = mf_.range("dflash2");
         if (!r_df2.empty()) {
             if (const auto* v = df2_meta->get("layers"))        df2_layers_ = uint32_t(v->u64());
@@ -1529,25 +1549,52 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
         run_i8_gemm_nax(pfx + "ffn_down_shexp.weight", pbuf_sh_h_, pbuf_sh_out_, T, exact_f32_i8);
         const uint32_t total_slots = T * cfg_.n_expert_used;
         BatchedStqParams bsp{cfg_.n_embd, cfg_.n_ff, l * cfg_.n_expert, cfg_.n_expert_used, T};
+        const bool use_grouped = (T >= 4u);
+        if (use_grouped) {
+            GroupSlotsParams gsp{total_slots, cfg_.n_expert};
+            stream_->dispatch(p_stq_group_slots_, {1, 1, 1}, {1, 1, 1},
+                              {{&pbuf_top_ids_, 0, 0}, {&pbuf_grp_expert_, 0, 1},
+                               {&pbuf_grp_count_, 0, 2}, {&pbuf_grp_slots_, 0, 3},
+                               {&pbuf_n_groups_, 0, 4}},
+                              {{&gsp, sizeof(gsp), 5}});
+        }
         stream_->dispatch(p_stq_b_gu_prep_, {cfg_.n_embd / 128u, total_slots, 2u}, {128, 1, 1},
                           {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
                            {&pbuf_mixed_, 0, 3}, {&pbuf_b_xprep_, 0, 4}},
                           {{&bsp, sizeof(bsp), 5}});
         stream_->memory_barrier();
-        stream_->dispatch(p_stq_b_gu_gemv_, {cfg_.n_ff / 16u, total_slots, 2u}, {128, 1, 1},
-                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
-                           {&pbuf_b_xprep_, 0, 3}, {&pbuf_b_yinner_, 0, 4}},
-                          {{&bsp, sizeof(bsp), 5}});
+        if (use_grouped) {
+            stream_->dispatch(p_stq_grp_gu_gemm_, {cfg_.n_ff / 16u, total_slots, 2u}, {128, 1, 1},
+                              {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1},
+                               {&pbuf_grp_expert_, 0, 2}, {&pbuf_grp_count_, 0, 3},
+                               {&pbuf_grp_slots_, 0, 4}, {&pbuf_n_groups_, 0, 5},
+                               {&pbuf_b_xprep_, 0, 6}, {&pbuf_b_yinner_, 0, 7}},
+                              {{&bsp, sizeof(bsp), 8}});
+        } else {
+            stream_->dispatch(p_stq_b_gu_gemv_, {cfg_.n_ff / 16u, total_slots, 2u}, {128, 1, 1},
+                              {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                               {&pbuf_b_xprep_, 0, 3}, {&pbuf_b_yinner_, 0, 4}},
+                              {{&bsp, sizeof(bsp), 5}});
+        }
         stream_->memory_barrier();
         stream_->dispatch(p_stq_b_swiglu_, {cfg_.n_ff / 128u, total_slots, 1u}, {128, 1, 1},
                           {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
                            {&pbuf_b_yinner_, 0, 3}, {&pbuf_b_hprep_, 0, 4}},
                           {{&bsp, sizeof(bsp), 5}});
         stream_->memory_barrier();
-        stream_->dispatch(p_stq_b_dn_gemv_, {cfg_.n_embd / 16u, total_slots, 1u}, {128, 1, 1},
-                          {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
-                           {&pbuf_b_hprep_, 0, 3}, {&pbuf_b_dinner_, 0, 4}},
-                          {{&bsp, sizeof(bsp), 5}});
+        if (use_grouped) {
+            stream_->dispatch(p_stq_grp_dn_gemm_, {cfg_.n_embd / 16u, total_slots, 1u}, {128, 1, 1},
+                              {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1},
+                               {&pbuf_grp_expert_, 0, 2}, {&pbuf_grp_count_, 0, 3},
+                               {&pbuf_grp_slots_, 0, 4}, {&pbuf_n_groups_, 0, 5},
+                               {&pbuf_b_hprep_, 0, 6}, {&pbuf_b_dinner_, 0, 7}},
+                              {{&bsp, sizeof(bsp), 8}});
+        } else {
+            stream_->dispatch(p_stq_b_dn_gemv_, {cfg_.n_embd / 16u, total_slots, 1u}, {128, 1, 1},
+                              {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
+                               {&pbuf_b_hprep_, 0, 3}, {&pbuf_b_dinner_, 0, 4}},
+                              {{&bsp, sizeof(bsp), 5}});
+        }
         stream_->memory_barrier();
         stream_->dispatch(p_stq_b_dn_post_, {cfg_.n_embd / 128u, total_slots, 1u}, {128, 1, 1},
                           {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&pbuf_top_ids_, 0, 2},
@@ -1657,6 +1704,51 @@ void Qwen4MetalEngine::restore_recurrent_state() {
     for (auto& b : qsa_idx_dead_) { std::memcpy(b.host_ptr(), snap_qsa_dead_.data() + off, b.bytes()); off += b.bytes(); }
 }
 
+void Qwen4MetalEngine::clear_prefix_cache() {
+    cached_tokens_.clear();
+    prefix_checkpoints_.clear();
+}
+
+void Qwen4MetalEngine::save_prefix_checkpoint(uint32_t n_tokens) {
+    // Keep at most 12 checkpoints (~300 MiB host RAM max) by dropping intermediate ones if needed
+    if (prefix_checkpoints_.size() >= 12u) {
+        prefix_checkpoints_.erase(prefix_checkpoints_.begin() + 1);
+    }
+    PrefixCheckpoint cp;
+    cp.n_tokens = n_tokens;
+    size_t gs = 0, gc = 0, qt = 0, qd = 0;
+    for (const auto& b : gdn_state_) gs += b.bytes();
+    for (const auto& b : gdn_conv_hist_) gc += b.bytes();
+    for (const auto& b : qsa_idx_tail_) qt += b.bytes();
+    for (const auto& b : qsa_idx_dead_) qd += b.bytes();
+    cp.gdn_state.resize(gs);
+    cp.gdn_conv.resize(gc);
+    cp.qsa_tail.resize(qt);
+    cp.qsa_dead.resize(qd);
+    cp.ple_hist.resize(ple_hist_.bytes());
+    size_t off = 0;
+    for (const auto& b : gdn_state_) { std::memcpy(cp.gdn_state.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (const auto& b : gdn_conv_hist_) { std::memcpy(cp.gdn_conv.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (const auto& b : qsa_idx_tail_) { std::memcpy(cp.qsa_tail.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (const auto& b : qsa_idx_dead_) { std::memcpy(cp.qsa_dead.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
+    std::memcpy(cp.ple_hist.data(), ple_hist_.host_ptr(), ple_hist_.bytes());
+    prefix_checkpoints_.push_back(std::move(cp));
+}
+
+void Qwen4MetalEngine::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
+    size_t off = 0;
+    for (auto& b : gdn_state_) { std::memcpy(b.host_ptr(), cp.gdn_state.data() + off, b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (auto& b : gdn_conv_hist_) { std::memcpy(b.host_ptr(), cp.gdn_conv.data() + off, b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (auto& b : qsa_idx_tail_) { std::memcpy(b.host_ptr(), cp.qsa_tail.data() + off, b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (auto& b : qsa_idx_dead_) { std::memcpy(b.host_ptr(), cp.qsa_dead.data() + off, b.bytes()); off += b.bytes(); }
+    std::memcpy(ple_hist_.host_ptr(), cp.ple_hist.data(), ple_hist_.bytes());
+}
 void Qwen4MetalEngine::df2_commit_taps(uint32_t T, uint32_t pos0) {
     if (!df2_loaded_ || T == 0) return;
     stream_->begin();
@@ -1912,14 +2004,18 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
                                 std::string& output_text,
                                 Qwen4MetalStats& stats,
                                 std::string& err,
-                                const TokenCallback& on_token) {
+                                const TokenCallback& on_token,
+                                const CancelCallback& is_cancelled) {
     if (!loaded_) { err = "engine not loaded"; return false; }
 
     std::vector<int32_t> tokens;
     if (!tok_.encode(prompt, /*parse_special=*/true, {}, {}, tokens, err)) return false;
     if (tokens.empty()) { err = "empty prompt"; return false; }
+    if (tokens.size() >= cfg_.max_seq) {
+        err = "prompt length (" + std::to_string(tokens.size()) + ") exceeds max_seq (" + std::to_string(cfg_.max_seq) + ")";
+        return false;
+    }
 
-    reset_state();
     stats = Qwen4MetalStats{};
     stats.prompt_tokens = uint32_t(tokens.size());
     stats.gpu_allocated_bytes = dev_->current_allocated_bytes();
@@ -1928,15 +2024,59 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
     uint64_t rng = sp.seed ? sp.seed
                            : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
 
-    // Batched M5 NAX prefill in chunks of up to kMaxPrefillChunk (64) tokens
+    // Batched M5 NAX prefill with automatic multi-turn prefix caching!
+    // When speculative mode is off, find the longest saved checkpoint matching `tokens`
+    // (strictly < n_prompt so we still evaluate at least 1 token to produce fresh logits).
     const auto t_pre0 = std::chrono::steady_clock::now();
     const uint32_t n_prompt = uint32_t(tokens.size());
     const bool spec_on = df2_loaded_ && use_speculative_ && (sp.temperature <= 0.0f) && (max_tokens >= 8u);
-    if (n_prompt == 1u && !spec_on) {
-        step(tokens[0], -1, -1, 0, /*compute_logits=*/true);
+
+    uint32_t reused = 0;
+    if (!spec_on && !cached_tokens_.empty() && !prefix_checkpoints_.empty()) {
+        uint32_t lcp = 0;
+        const uint32_t lim = std::min<uint32_t>(uint32_t(cached_tokens_.size()), n_prompt - 1u);
+        while (lcp < lim && cached_tokens_[lcp] == tokens[lcp]) ++lcp;
+        int best_idx = -1;
+        for (int i = int(prefix_checkpoints_.size()) - 1; i >= 0; --i) {
+            if (prefix_checkpoints_[i].n_tokens <= lcp) {
+                best_idx = i;
+                break;
+            }
+        }
+        if (best_idx >= 0) {
+            restore_prefix_checkpoint(prefix_checkpoints_[best_idx]);
+            reused = prefix_checkpoints_[best_idx].n_tokens;
+            prefix_checkpoints_.resize(size_t(best_idx + 1));
+            cached_tokens_.resize(reused);
+        } else {
+            reset_state();
+            clear_prefix_cache();
+        }
     } else {
-        uint32_t off = 0;
+        reset_state();
+        clear_prefix_cache();
+    }
+    stats.cached_tokens = reused;
+
+    uint32_t off = reused;
+    uint32_t last_cp_pos = reused;
+    if (n_prompt - off == 1u && !spec_on) {
+        const int32_t p0 = (off >= 2) ? tokens[off - 2] : -1;
+        const int32_t p1 = (off >= 1) ? tokens[off - 1] : -1;
+        step(tokens[off], p0, p1, off, /*compute_logits=*/true);
+        off = n_prompt;
+    } else {
         while (off < n_prompt) {
+            if (is_cancelled && is_cancelled()) {
+                stats.finish_reason = "cancelled";
+                stats.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+                // Keep whatever prefix we already processed cached so a retry is even faster!
+                if (!spec_on && off > last_cp_pos) {
+                    cached_tokens_.assign(tokens.begin(), tokens.begin() + off);
+                    save_prefix_checkpoint(off);
+                }
+                return true;
+            }
             const uint32_t chunk = std::min<uint32_t>(kMaxPrefillChunk, n_prompt - off);
             const int32_t p0 = (off >= 2) ? tokens[off - 2] : -1;
             const int32_t p1 = (off >= 1) ? tokens[off - 1] : -1;
@@ -1948,7 +2088,18 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
                 if (spec_on) df2_commit_taps(chunk, off);
             }
             off += chunk;
+            // Save periodic checkpoints every 512 tokens during long system-prompt prefill
+            if (!spec_on && !is_last && (off - last_cp_pos >= 512u)) {
+                cached_tokens_.assign(tokens.begin(), tokens.begin() + off);
+                save_prefix_checkpoint(off);
+                last_cp_pos = off;
+            }
         }
+    }
+    // Save a checkpoint at the end of the prompt so the next turn reuses 100% of this prompt!
+    if (!spec_on && n_prompt > last_cp_pos) {
+        cached_tokens_.assign(tokens.begin(), tokens.begin() + n_prompt);
+        save_prefix_checkpoint(n_prompt);
     }
     stats.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
@@ -1960,7 +2111,6 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
     uint32_t pos = n_prompt;
     int32_t prev0 = (n_prompt >= 2) ? tokens[n_prompt - 2] : -1;
     int32_t prev1 = tokens.back();
-
     auto emit_token = [&](int32_t tok) -> bool {
         if (tok == cfg_.eos_token_id || tok == cfg_.ple_eos_token_id) {
             stats.finish_reason = "stop";
