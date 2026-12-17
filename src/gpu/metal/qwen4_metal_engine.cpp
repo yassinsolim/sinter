@@ -1,0 +1,895 @@
+// src/gpu/metal/qwen4_metal_engine.cpp
+// End-to-end Apple Silicon Metal 4 inference engine for Qwen4-35B-A3B (.basalt STQ-PAIR1 pack).
+#include "qwen4_metal_engine.hpp"
+#include "basalt/program/qwen_forms.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sstream>
+#include <stdexcept>
+#include <unistd.h>
+
+namespace basalt::metal {
+namespace {
+
+// Half-precision (IEEE 754 binary16) to float32
+inline float fp16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = (uint32_t(h & 0x8000u)) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t man  = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = man, e = 127 - 14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            bits = sign | (e << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// IQ4_NL codebook (matches ggml-common.h kvalues_iq4nl, no -8 shift)
+constexpr int8_t kIq4Nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+// Dequantize one IQ4_NL row of `hd` elements (hd=128 -> 4 blocks x 18 bytes = 72 bytes)
+inline void dequant_iq4_nl_row(const uint8_t* raw, float* out, uint32_t hd) noexcept {
+    const uint32_t nb = hd / 32u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + b * 18u;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const float d = fp16_to_f32(dh);
+        const uint8_t* qs = blk + 2;
+        float* dst = out + b * 32u;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const uint8_t byte = qs[j];
+            dst[j]      = d * float(kIq4Nl[byte & 0xFu]);
+            dst[j + 16] = d * float(kIq4Nl[byte >> 4]);
+        }
+    }
+}
+
+// Exact PLE n-gram hash matching basalt/src/models/qwen4exp/kernels/ngram.cpp:74-108
+inline void compute_ple_rows(int32_t token, int32_t prev0, int32_t prev1,
+                             const Qwen4MetalConfig& cfg, uint32_t out_rows[16]) noexcept {
+    // prev0 = oldest (t-2), prev1 = newest (t-1); EOS cut propagates forward from newest to oldest
+    int64_t ctx[3];
+    ctx[0] = token;
+    bool cut = false;
+    const int32_t preds[2] = {prev1, prev0};  // s=1 -> prev1 (newest), s=2 -> prev0 (oldest)
+    for (int s = 1; s < 3; ++s) {
+        int32_t t = cut ? -1 : preds[s - 1];
+        if (t == cfg.ple_eos_token_id) {
+            cut = true;
+            t = -1;
+        }
+        ctx[s] = t;
+    }
+    const uint64_t mixed2 = (uint64_t(ctx[0]) * cfg.ple_mult[0]) ^ (uint64_t(ctx[1]) * cfg.ple_mult[1]);
+    const uint64_t mixed3 = mixed2 ^ (uint64_t(ctx[2]) * cfg.ple_mult[2]);
+    for (int h = 0; h < 8; ++h) {
+        out_rows[h]     = uint32_t(cfg.ple_offset[h]     + (mixed2 % cfg.ple_vocab[h]));
+        out_rows[h + 8] = uint32_t(cfg.ple_offset[h + 8] + (mixed3 % cfg.ple_vocab[h + 8]));
+    }
+}
+
+bool pread_all(int fd, void* dst, uint64_t n, uint64_t off, std::string& err) {
+    auto* p = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < n) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(n - done, 64ull << 20));
+        const ssize_t r = ::pread(fd, p + done, chunk, static_cast<off_t>(off + done));
+        if (r <= 0) {
+            err = "pread failed at offset " + std::to_string(off + done);
+            return false;
+        }
+        done += static_cast<uint64_t>(r);
+    }
+    return true;
+}
+
+// Shader parameter structs (must match Metal shaders verbatim)
+struct GemvParams       { uint32_t rows, cols; float matrix_scale; };
+struct HcParams         { uint32_t n_embd, hc, hc_lr; float eps; };
+struct RmsNormParams    { uint32_t rows, cols; float eps; };
+struct RopeParams       { uint32_t n_tokens, n_heads, head_dim, rope_dim; float theta; };
+struct GdnDecodeParams  { uint32_t h_k, h_v, S, C; float eps; int32_t gate_act; };
+struct QsaDecodeParams  { uint32_t n_q_heads, n_kv_heads, head_dim, seq_len; float scale; };
+struct SplitParams      { uint32_t n_head, head_dim; };
+struct RouterParams     { uint32_t n_experts, top_k, norm_topk; };
+struct SwigluParams     { uint32_t n; };
+struct MoeCombineParams { uint32_t n_embd, k; };
+struct StqHadParams     { uint32_t n, mode; };
+struct StqGemvParams    { uint32_t n_in, n_out, rate_n, row_idx; };
+
+}  // namespace
+
+Qwen4MetalEngine::~Qwen4MetalEngine() {
+    unload();
+}
+
+void Qwen4MetalEngine::unload() {
+    ple_reader_.close();
+    buf_dense_ = {};
+    buf_dense_i8_ = {};
+    buf_hc_fp8_ = {};
+    buf_head_i8_ = {};
+    buf_experts_ = {};
+    token_embd_q8_0_.clear();
+    token_embd_q8_0_.shrink_to_fit();
+    gdn_state_.clear();
+    gdn_conv_hist_.clear();
+    qsa_k_fp4_.clear();
+    qsa_v_fp4_.clear();
+    ple_hist_ = {};
+    stream_.reset();
+    dev_.reset();
+    loaded_ = false;
+}
+
+bool Qwen4MetalEngine::load(const std::string& basalt_path,
+                            const std::string& metallib_path,
+                            uint32_t max_seq,
+                            std::string& err) {
+    unload();
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (!mf_.open(basalt_path, err, /*allow_parts=*/true)) return false;
+    if (!mf_.load_meta(err)) return false;
+
+    cfg_.max_seq = max_seq;
+
+    // 1. Parse gguf_kv geometry & PLE constants
+    const auto* kv = mf_.meta().get("gguf_kv");
+    if (!kv) { err = "meta missing gguf_kv"; return false; }
+    auto get_u = [&](const char* k, uint32_t& dst) {
+        if (const auto* v = kv->get(k)) dst = uint32_t(v->u64());
+    };
+    get_u("qwen4exp.block_count", cfg_.n_layers);
+    get_u("qwen4exp.embedding_length", cfg_.n_embd);
+    get_u("qwen4exp.expert_count", cfg_.n_expert);
+    get_u("qwen4exp.expert_used_count", cfg_.n_expert_used);
+    get_u("qwen4exp.expert_feed_forward_length", cfg_.n_ff);
+    get_u("qwen4exp.attention.head_count", cfg_.n_head);
+    get_u("qwen4exp.attention.head_count_kv", cfg_.n_head_kv);
+    get_u("qwen4exp.attention.key_length", cfg_.head_dim);
+    get_u("qwen4exp.full_attention_interval", cfg_.qsa_interval);
+    get_u("qwen4exp.hyper_connection.count", cfg_.hc);
+    get_u("qwen4exp.hyper_connection.low_rank", cfg_.hc_lr);
+    get_u("qwen4exp.rope.dimension_count", cfg_.rope_dim);
+    get_u("qwen4exp.embedding_length_per_layer_input", cfg_.ple_dim);
+    if (const auto* v = kv->get("qwen4exp.rope.freq_base")) cfg_.rope_theta = float(v->num());
+    if (const auto* v = kv->get("qwen4exp.attention.layer_norm_rms_epsilon")) cfg_.rms_eps = float(v->num());
+    if (const auto* v = kv->get("tokenizer.ggml.eos_token_id")) cfg_.eos_token_id = int32_t(v->i64());
+    if (const auto* v = kv->get("qwen4exp.ple.eos_token_id")) cfg_.ple_eos_token_id = int32_t(v->i64());
+
+    if (const auto* vm = kv->get("qwen4exp.ple.layer_multipliers"); vm && vm->items.size() == 3) {
+        for (int i = 0; i < 3; ++i) cfg_.ple_mult[i] = vm->items[i].u64();
+    }
+    if (const auto* vv = kv->get("qwen4exp.ple.head_vocab_sizes"); vv && vv->items.size() == 16) {
+        for (int i = 0; i < 16; ++i) cfg_.ple_vocab[i] = vv->items[i].u64();
+    }
+    if (const auto* vo = kv->get("qwen4exp.ple.head_offsets"); vo && vo->items.size() == 16) {
+        for (int i = 0; i < 16; ++i) cfg_.ple_offset[i] = vo->items[i].u64();
+    }
+
+    // 2. Load BPE tokenizer from pack sections
+    {
+        std::vector<uint8_t> vocab, merges, types;
+        if (!mf_.read("tokenizer/vocab.json", vocab, err) ||
+            !mf_.read("tokenizer/merges.txt", merges, err) ||
+            !mf_.read("tokenizer/token_type.json", types, err)) {
+            return false;
+        }
+        tok_.set_pretokenize(basalt::program::tokenizer::pretok_qwen35);
+        if (!tok_.load(std::string_view(reinterpret_cast<const char*>(vocab.data()), vocab.size()),
+                       std::string_view(reinterpret_cast<const char*>(merges.data()), merges.size()),
+                       std::string_view(reinterpret_cast<const char*>(types.data()), types.size()),
+                       err)) {
+            return false;
+        }
+    }
+
+    // 3. Parse dense.index
+    {
+        std::vector<uint8_t> raw;
+        if (!mf_.read("dense.index", raw, err)) return false;
+        std::istringstream iss(std::string(raw.begin(), raw.end()));
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ls(line);
+            std::string name;
+            uint64_t f0, kind, off, bytes, f4, f5, ne0, ne1;
+            if (!(ls >> name >> f0 >> kind >> off >> bytes >> f4 >> f5 >> ne0 >> ne1)) continue;
+            dense_map_[name] = DenseEntry{off, bytes, uint32_t(kind), uint32_t(ne0), uint32_t(ne1)};
+        }
+    }
+
+    // 4. Parse dense_i8, hc_fp8, head_i8 metadata
+    if (const auto* di8 = mf_.meta().get("dense_i8")) {
+        if (const auto* ts = di8->get("tensors")) {
+            for (const auto& [name, obj] : ts->members) {
+                I8Entry e;
+                if (const auto* v = obj.get("offset")) e.codes_off = v->u64();
+                if (const auto* v = obj.get("scales_offset")) e.scales_off = v->u64();
+                if (const auto* v = obj.get("in")) e.in_dim = uint32_t(v->u64());
+                if (const auto* v = obj.get("out")) e.out_dim = uint32_t(v->u64());
+                i8_map_[name] = e;
+            }
+        }
+    }
+    if (const auto* hc = mf_.meta().get("hc_fp8")) {
+        if (const auto* ts = hc->get("tensors")) {
+            for (const auto& [name, obj] : ts->members) {
+                Fp8Entry e;
+                if (const auto* v = obj.get("codes")) e.codes_off = v->u64();
+                if (const auto* v = obj.get("scales")) e.scales_off = v->u64();
+                if (const auto* v = obj.get("rows")) e.rows = uint32_t(v->u64());
+                if (const auto* v = obj.get("cols")) e.cols = uint32_t(v->u64());
+                fp8_map_[name] = e;
+            }
+        }
+    }
+    if (const auto* hi8 = mf_.meta().get("head_i8")) {
+        if (const auto* v = hi8->get("scales_offset")) head_scales_off_ = v->u64();
+        if (const auto* v = hi8->get("out")) cfg_.vocab_size = uint32_t(v->u64());
+    }
+
+    // 5. Parse experts.layout (v8 per-expert variable-rate STQ-PAIR1)
+    {
+        std::vector<uint8_t> raw;
+        if (!mf_.read("experts.layout", raw, err)) return false;
+        experts_.assign(cfg_.n_layers, std::vector<ExpertMeta>(cfg_.n_expert));
+        std::vector<uint64_t> layer_cursor(cfg_.n_layers, 0);
+        std::istringstream iss(std::string(raw.begin(), raw.end()));
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ls(line);
+            if (line[0] == 'e') {
+                char tag;
+                uint32_t l, e, gu, dn, up;
+                uint64_t bsz;
+                if (ls >> tag >> l >> e >> gu >> dn >> up >> bsz) {
+                    if (l < cfg_.n_layers && e < cfg_.n_expert) {
+                        experts_[l][e] = ExpertMeta{layer_cursor[l], bsz, gu, dn};
+                        layer_cursor[l] += bsz;
+                    }
+                }
+            } else {
+                uint32_t l, gu, dn;
+                uint64_t off, max_b;
+                if (ls >> l >> gu >> dn >> off >> max_b) {
+                    if (l < cfg_.n_layers) layer_cursor[l] = off;
+                }
+            }
+        }
+    }
+
+    // 6. Initialize MetalDevice, load metallib, compile pipelines
+    dev_ = std::make_unique<MetalDevice>();
+    dev_->load_library(metallib_path);
+    stream_ = std::make_unique<MetalStream>(dev_->create_stream());
+
+    p_gemv_i8_       = dev_->get_pipeline("gemv_i8_row_f32");
+    p_gemv_fp8_      = dev_->get_pipeline("gemv_fp8_row_f32");
+    p_gemv_bf16_     = dev_->get_pipeline("gemv_bf16_row_f32");
+    p_hc_norm_       = dev_->get_pipeline("hc_norm_streams_f32");
+    p_hc_silu_div_   = dev_->get_pipeline("hc_silu_div_f32");
+    p_hc_mix_gate_   = dev_->get_pipeline("hc_mix_gate_f32");
+    p_hc_write_      = dev_->get_pipeline("hc_write_f32");
+    p_gdn_conv_      = dev_->get_pipeline("gdn_conv1d_silu_f32");
+    p_gdn_ab_        = dev_->get_pipeline("gdn_ab_epilogue_f32");
+    p_gdn_rec_       = dev_->get_pipeline("gdn_recurrence_decode_f32");
+    p_qsa_split_     = dev_->get_pipeline("qsa_split_q_gate_f32");
+    p_rmsnorm_       = dev_->get_pipeline("rmsnorm_f32");
+    p_rope_tab_      = dev_->get_pipeline("rope_partial_tab_f32");
+    p_kv_append_fp4_ = dev_->get_pipeline("kv_append_fp4");
+    p_qsa_attn_fp4_  = dev_->get_pipeline("qsa_decode_attn_fp4kv");
+    p_moe_router_    = dev_->get_pipeline("moe_router_topk_f32");
+    p_swiglu_        = dev_->get_pipeline("swiglu_f32");
+    p_moe_combine_   = dev_->get_pipeline("moe_combine_f32");
+    p_stq_had_       = dev_->get_pipeline("stq_fwht128_vec_f32");
+    p_stq_gemv_      = dev_->get_pipeline("gemv_stq_pair1_f32");
+    p_ple_gate_      = dev_->get_pipeline("ple_gate_f32");
+    p_ple_norm_conv_ = dev_->get_pipeline("ple_norm_conv_f32");
+
+    // 7. Load weight sections into UMA MetalBuffers (using pread to avoid polluting page cache)
+    const int fd = ::open(basalt_path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "failed to open " + basalt_path; return false; }
+    ::fcntl(fd, F_NOCACHE, 1);
+
+    auto load_section = [&](const char* name, MetalBuffer& dst) -> bool {
+        const auto r = mf_.range(name);
+        if (r.empty()) { err = std::string("missing section ") + name; return false; }
+        dst = dev_->alloc(r.bytes);
+        return pread_all(fd, dst.host_ptr(), r.bytes, r.offset, err);
+    };
+
+    if (!load_section("dense", buf_dense_) ||
+        !load_section("dense_i8", buf_dense_i8_) ||
+        !load_section("hc_fp8", buf_hc_fp8_) ||
+        !load_section("head_i8", buf_head_i8_) ||
+        !load_section("experts", buf_experts_)) {
+        ::close(fd);
+        return false;
+    }
+
+    // Load token_embd.weight (Q8_0, 515 MiB) into host vector for instant CPU lookup
+    const auto gguf_sec = mf_.range("gguf");
+    const auto* ts = mf_.meta().get("tensors");
+    if (!ts) { ::close(fd); err = "meta missing tensors"; return false; }
+    if (const auto* te = ts->get("token_embd.weight")) {
+        const uint64_t off = te->get("offset")->u64();
+        const uint64_t sz  = te->get("bytes")->u64();
+        token_embd_q8_0_.resize(sz);
+        if (!pread_all(fd, token_embd_q8_0_.data(), sz, gguf_sec.offset + off, err)) {
+            ::close(fd);
+            return false;
+        }
+    }
+    ::close(fd);
+
+    // 8. Open direct-SSD PLE reader on per_layer_token_embd.weight (IQ4_NL, 72 bytes/row, 0 RAM!)
+    if (const auto* ple_t = ts->get("per_layer_token_embd.weight")) {
+        const uint64_t ple_off = gguf_sec.offset + ple_t->get("offset")->u64();
+        const uint32_t row_bytes = (cfg_.ple_dim / 32u) * 18u;  // 72 bytes for hd=128
+        const uint64_t n_rows = ple_t->get("bytes")->u64() / row_bytes;
+        if (!ple_reader_.open(basalt_path, ple_off, n_rows, /*max_inflight=*/32, /*cache_rows=*/0, err, row_bytes)) {
+            return false;
+        }
+    }
+
+    // 9. Build FP64 RoPE cos/sin tables [max_seq, 32]
+    const uint32_t half_rot = cfg_.rope_dim / 2u;
+    buf_cos_tab_ = dev_->alloc(size_t(cfg_.max_seq) * half_rot * sizeof(float));
+    buf_sin_tab_ = dev_->alloc(size_t(cfg_.max_seq) * half_rot * sizeof(float));
+    auto* ctab = static_cast<float*>(buf_cos_tab_.host_ptr());
+    auto* stab = static_cast<float*>(buf_sin_tab_.host_ptr());
+    for (uint32_t p = 0; p < cfg_.max_seq; ++p) {
+        for (uint32_t i = 0; i < half_rot; ++i) {
+            const double freq = std::pow(double(cfg_.rope_theta), -double(2u * i) / double(cfg_.rope_dim));
+            const double ang  = double(p) * freq;
+            ctab[size_t(p) * half_rot + i] = float(std::cos(ang));
+            stab[size_t(p) * half_rot + i] = float(std::sin(ang));
+        }
+    }
+
+    // 10. Allocate persistent state (GDN states, QSA NVFP4 KV cache, PLE conv history)
+    const uint32_t C = (2u * cfg_.ssm_k_heads + cfg_.ssm_v_heads) * cfg_.ssm_state_size;  // 8192
+    for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        if ((l % cfg_.qsa_interval) == (cfg_.qsa_interval - 1u)) {
+            const size_t kv_bytes = size_t(cfg_.max_seq) * cfg_.n_head_kv * 144u;
+            qsa_k_fp4_.push_back(dev_->alloc(kv_bytes));
+            qsa_v_fp4_.push_back(dev_->alloc(kv_bytes));
+        } else {
+            gdn_state_.push_back(dev_->alloc(size_t(cfg_.ssm_state_size) * cfg_.ssm_v_heads * cfg_.ssm_state_size * sizeof(float)));
+            gdn_conv_hist_.push_back(dev_->alloc(size_t(C) * 3u * sizeof(float)));
+        }
+    }
+    ple_hist_ = dev_->alloc(size_t(cfg_.hc * cfg_.n_embd) * 9u * sizeof(float));
+
+    // 11. Allocate per-token scratch buffers
+    const uint32_t hc_dim = cfg_.hc * cfg_.n_embd;  // 8192
+    buf_R_      = dev_->alloc(hc_dim * sizeof(float));
+    buf_xn_     = dev_->alloc(hc_dim * sizeof(float));
+    buf_lo_     = dev_->alloc(cfg_.hc_lr * sizeof(float));
+    buf_up_     = dev_->alloc(hc_dim * sizeof(float));
+    buf_mixed_  = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_bo_     = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_inj_    = dev_->alloc(cfg_.hc * sizeof(float));
+    buf_inj2_   = dev_->alloc(cfg_.hc * sizeof(float));
+
+    buf_qkv_    = dev_->alloc(C * sizeof(float));
+    buf_h_      = dev_->alloc(C * sizeof(float));
+    buf_alpha_  = dev_->alloc(cfg_.ssm_v_heads * sizeof(float));
+    buf_beta_   = dev_->alloc(cfg_.ssm_v_heads * sizeof(float));
+    buf_decay_  = dev_->alloc(cfg_.ssm_v_heads * sizeof(float));
+    buf_z_      = dev_->alloc(cfg_.ssm_v_heads * cfg_.ssm_state_size * sizeof(float));
+    buf_y_      = dev_->alloc(cfg_.ssm_v_heads * cfg_.ssm_state_size * sizeof(float));
+
+    buf_qfull_  = dev_->alloc(cfg_.n_head * 2u * cfg_.head_dim * sizeof(float));
+    buf_qcur_   = dev_->alloc(cfg_.n_head * cfg_.head_dim * sizeof(float));
+    buf_qgate_  = dev_->alloc(cfg_.n_head * cfg_.head_dim * sizeof(float));
+    buf_kcur_   = dev_->alloc(cfg_.n_head_kv * cfg_.head_dim * sizeof(float));
+    buf_vcur_   = dev_->alloc(cfg_.n_head_kv * cfg_.head_dim * sizeof(float));
+    buf_attn_   = dev_->alloc(cfg_.n_head * cfg_.head_dim * sizeof(float));
+    buf_pos_    = dev_->alloc(sizeof(int32_t));
+
+    buf_router_logits_ = dev_->alloc(cfg_.n_expert * sizeof(float));
+    buf_top_ids_       = dev_->alloc(cfg_.n_expert_used * sizeof(int32_t));
+    buf_top_w_         = dev_->alloc(cfg_.n_expert_used * sizeof(float));
+
+    buf_sh_gate_   = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_sh_up_     = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_sh_h_      = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_sh_out_    = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_sh_scalar_ = dev_->alloc(sizeof(float));
+
+    buf_exp_xprep_ = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_exp_g_in_  = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_exp_u_in_  = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_exp_g_     = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_exp_u_     = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_exp_h_     = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_exp_hprep_ = dev_->alloc(cfg_.n_ff * sizeof(float));
+    buf_exp_d_in_  = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_exp_parts_ = dev_->alloc(cfg_.n_expert_used * cfg_.n_embd * sizeof(float));
+
+    buf_ple_emb_   = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_ple_key_   = dev_->alloc(hc_dim * sizeof(float));
+    buf_ple_val_   = dev_->alloc(cfg_.n_embd * sizeof(float));
+    buf_ple_gate_  = dev_->alloc(cfg_.hc * sizeof(float));
+
+    buf_logits_    = dev_->alloc(cfg_.vocab_size * sizeof(float));
+
+    reset_state();
+    loaded_ = true;
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[Sinter] Loaded Qwen4-35B-A3B STQ-2.75bpw in %.2fs | Metal GPU alloc = %.2f GiB\n",
+                load_s, double(dev_->current_allocated_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+void Qwen4MetalEngine::reset_state() {
+    for (auto& b : gdn_state_) std::memset(b.host_ptr(), 0, b.bytes());
+    for (auto& b : gdn_conv_hist_) std::memset(b.host_ptr(), 0, b.bytes());
+    std::memset(ple_hist_.host_ptr(), 0, ple_hist_.bytes());
+}
+
+void Qwen4MetalEngine::embed_token_q8_0(int32_t token, float* dst) {
+    // Q8_0 row: n_embd/32 blocks x 34 bytes (2B f16 scale + 32B int8)
+    const uint32_t nb = cfg_.n_embd / 32u;
+    const uint64_t row_bytes = uint64_t(nb) * 34ull;
+    const uint8_t* row = token_embd_q8_0_.data() + uint64_t(token) * row_bytes;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = row + b * 34u;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const float d = fp16_to_f32(dh);
+        const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        float* out = dst + b * 32u;
+        for (uint32_t j = 0; j < 32u; ++j) out[j] = d * float(qs[j]);
+    }
+}
+
+void Qwen4MetalEngine::run_i8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y) {
+    const auto& e = i8_map_.at(name);
+    GemvParams p{e.out_dim, e.in_dim, 1.0f};
+    stream_->dispatch(p_gemv_i8_, {(e.out_dim + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&buf_dense_i8_, e.codes_off, 0},
+                       {&buf_dense_i8_, e.scales_off, 1},
+                       {&x, 0, 2},
+                       {&y, 0, 3}},
+                      {{&p, sizeof(p), 4}});
+}
+
+void Qwen4MetalEngine::run_fp8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y) {
+    const auto& e = fp8_map_.at(name);
+    GemvParams p{e.rows, e.cols, 1.0f};
+    stream_->dispatch(p_gemv_fp8_, {(e.rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&buf_hc_fp8_, e.codes_off, 0},
+                       {&buf_hc_fp8_, e.scales_off, 1},
+                       {&x, 0, 2},
+                       {&y, 0, 3}},
+                      {{&p, sizeof(p), 4}});
+}
+
+void Qwen4MetalEngine::run_bf16_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y) {
+    const auto& e = dense_map_.at(name);
+    const uint32_t rows = (e.ne1 == 0) ? 1u : e.ne1;
+    const uint32_t cols = e.ne0;
+    GemvParams p{rows, cols, 1.0f};
+    stream_->dispatch(p_gemv_bf16_, {(rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&buf_dense_, e.offset, 0}, {&x, 0, 1}, {&y, 0, 2}},
+                      {{&p, sizeof(p), 3}});
+}
+
+void Qwen4MetalEngine::run_hc_read(const std::string& prefix, bool compute_inject, MetalBuffer& inj_out) {
+    const auto& wn = dense_map_.at(prefix + "norm.weight");
+    HcParams hp{cfg_.n_embd, cfg_.hc, cfg_.hc_lr, cfg_.rms_eps};
+    // 1. Per-stream RMSNorm -> buf_xn_
+    stream_->dispatch(p_hc_norm_, {cfg_.hc, 1, 1}, {256, 1, 1},
+                      {{&buf_R_, 0, 0}, {&buf_dense_, wn.offset, 1}, {&buf_xn_, 0, 2}},
+                      {{&hp, sizeof(hp), 3}});
+    stream_->memory_barrier();
+    // 2. Down projection (FP8) -> buf_lo_, and optional inject (BF16) -> inj_out
+    run_fp8_gemv(prefix + "down.weight", buf_xn_, buf_lo_);
+    if (compute_inject) {
+        run_bf16_gemv(prefix + "inject.weight", buf_xn_, inj_out);
+    }
+    stream_->memory_barrier();
+    // 3. lo = silu(lo / hc)
+    stream_->dispatch(p_hc_silu_div_, {(cfg_.hc_lr + 63u) / 64u, 1, 1}, {64, 1, 1},
+                      {{&buf_lo_, 0, 0}}, {{&hp, sizeof(hp), 1}});
+    stream_->memory_barrier();
+    // 4. Up projection (FP8) -> buf_up_
+    run_fp8_gemv(prefix + "up.weight", buf_lo_, buf_up_);
+    stream_->memory_barrier();
+    // 5. mixed[d] = mean_c xn[c,d] * sigmoid(up[c,d])
+    stream_->dispatch(p_hc_mix_gate_, {(cfg_.n_embd + 127u) / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_xn_, 0, 0}, {&buf_up_, 0, 1}, {&buf_mixed_, 0, 2}},
+                      {{&hp, sizeof(hp), 3}});
+    stream_->memory_barrier();
+}
+
+void Qwen4MetalEngine::run_stq_expert(uint32_t layer, uint32_t expert_id, uint32_t slot) {
+    const auto& em = experts_[layer][expert_id];
+    const uint32_t ne = cfg_.n_embd;  // 2048
+    const uint32_t nf = cfg_.n_ff;    // 512
+    const uint32_t n_gu = 24u + 2u * (em.gu_type - 192u);
+    const uint32_t n_dn = 24u + 2u * (em.d_type  - 192u);
+    const uint64_t gu_bytes = (uint64_t(ne) * nf * n_gu) / 128ull;
+    const uint64_t dn_bytes = (uint64_t(nf) * ne * n_dn) / 128ull;
+    const uint64_t gate_off = em.offset;
+    const uint64_t up_off   = gate_off + gu_bytes;
+    const uint64_t down_off = up_off + gu_bytes;
+    // Six FP16 scale/sign vectors at tail of blob (matches exl3_cpu.cpp:287-318):
+    // [suh_g (ne), svh_g (nf), suh_u (ne), svh_u (nf), suh_d (nf), svh_d (ne)]
+    const uint64_t vec_bytes = 2ull * (2ull * (ne + nf) + nf + ne);  // 2*(5120 + 2560) = 15360 B
+    const uint64_t vec_off   = em.offset + em.bytes - vec_bytes;
+    const uint64_t suh_g = vec_off;
+    const uint64_t svh_g = vec_off + 2ull * ne;
+    const uint64_t suh_u = vec_off + 2ull * (ne + nf);
+    const uint64_t svh_u = vec_off + 2ull * (2ull * ne + nf);
+    const uint64_t suh_d = vec_off + 4ull * (ne + nf);
+    const uint64_t svh_d = vec_off + 4ull * (ne + nf) + 2ull * nf;
+    (void)dn_bytes;
+
+    // Gate: x_prep = H(suh_g * mixed) -> inner -> H(g_in) * svh_g
+    StqHadParams hp_pre_ne{ne, 0u}, hp_post_nf{nf, 1u}, hp_pre_nf{nf, 0u}, hp_post_ne{ne, 1u};
+    StqGemvParams gp_gu{ne, nf, n_gu, (n_gu - 24u) / 2u};
+    StqGemvParams gp_dn{nf, ne, n_dn, (n_dn - 24u) / 2u};
+
+    stream_->dispatch(p_stq_had_, {ne / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_mixed_, 0, 0}, {&buf_experts_, suh_g, 1}, {&buf_exp_xprep_, 0, 2}},
+                      {{&hp_pre_ne, sizeof(hp_pre_ne), 3}});
+    stream_->memory_barrier();
+    stream_->dispatch(p_stq_gemv_, {nf / 16u, 1, 1}, {128, 1, 1},
+                      {{&buf_experts_, gate_off, 0}, {&buf_exp_xprep_, 0, 1}, {&buf_exp_g_in_, 0, 2}},
+                      {{&gp_gu, sizeof(gp_gu), 3}});
+    stream_->memory_barrier();
+    stream_->dispatch(p_stq_had_, {nf / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_exp_g_in_, 0, 0}, {&buf_experts_, svh_g, 1}, {&buf_exp_g_, 0, 2}},
+                      {{&hp_post_nf, sizeof(hp_post_nf), 3}});
+
+    // Up: x_prep = H(suh_u * mixed) -> inner -> H(u_in) * svh_u
+    stream_->dispatch(p_stq_had_, {ne / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_mixed_, 0, 0}, {&buf_experts_, suh_u, 1}, {&buf_exp_xprep_, 0, 2}},
+                      {{&hp_pre_ne, sizeof(hp_pre_ne), 3}});
+    stream_->memory_barrier();
+    stream_->dispatch(p_stq_gemv_, {nf / 16u, 1, 1}, {128, 1, 1},
+                      {{&buf_experts_, up_off, 0}, {&buf_exp_xprep_, 0, 1}, {&buf_exp_u_in_, 0, 2}},
+                      {{&gp_gu, sizeof(gp_gu), 3}});
+    stream_->memory_barrier();
+    stream_->dispatch(p_stq_had_, {nf / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_exp_u_in_, 0, 0}, {&buf_experts_, svh_u, 1}, {&buf_exp_u_, 0, 2}},
+                      {{&hp_post_nf, sizeof(hp_post_nf), 3}});
+    stream_->memory_barrier();
+
+    // SwiGLU: h = silu(g) * u
+    SwigluParams sp{nf};
+    stream_->dispatch(p_swiglu_, {(nf / 4u + 127u) / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_exp_g_, 0, 0}, {&buf_exp_u_, 0, 1}, {&buf_exp_h_, 0, 2}},
+                      {{&sp, sizeof(sp), 3}});
+    stream_->memory_barrier();
+
+    // Down: h_prep = H(suh_d * h) -> inner -> H(d_in) * svh_d -> buf_exp_parts_[slot]
+    stream_->dispatch(p_stq_had_, {nf / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_exp_h_, 0, 0}, {&buf_experts_, suh_d, 1}, {&buf_exp_hprep_, 0, 2}},
+                      {{&hp_pre_nf, sizeof(hp_pre_nf), 3}});
+    stream_->memory_barrier();
+    stream_->dispatch(p_stq_gemv_, {ne / 16u, 1, 1}, {128, 1, 1},
+                      {{&buf_experts_, down_off, 0}, {&buf_exp_hprep_, 0, 1}, {&buf_exp_d_in_, 0, 2}},
+                      {{&gp_dn, sizeof(gp_dn), 3}});
+    stream_->memory_barrier();
+    stream_->dispatch(p_stq_had_, {ne / 128u, 1, 1}, {128, 1, 1},
+                      {{&buf_exp_d_in_, 0, 0}, {&buf_experts_, svh_d, 1},
+                       {&buf_exp_parts_, size_t(slot) * ne * sizeof(float), 2}},
+                      {{&hp_post_ne, sizeof(hp_post_ne), 3}});
+    stream_->memory_barrier();
+}
+
+int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint32_t pos, bool compute_logits) {
+    // 1. Issue async direct-SSD PLE read for this token (overlaps embedding + Layer 0!)
+    uint32_t ple_rows[16];
+    uint8_t ple_raw[16 * 72];
+    compute_ple_rows(token, prev0, prev1, cfg_, ple_rows);
+    auto ple_ticket = ple_reader_.issue(ple_rows, 16, ple_raw);
+
+    // 2. Token embedding lookup (Q8_0) -> broadcast across 4 HC streams in buf_R_
+    float emb[2048];
+    embed_token_q8_0(token, emb);
+    auto* R = static_cast<float*>(buf_R_.host_ptr());
+    for (uint32_t c = 0; c < cfg_.hc; ++c) {
+        std::memcpy(R + size_t(c) * cfg_.n_embd, emb, cfg_.n_embd * sizeof(float));
+    }
+    *static_cast<int32_t*>(buf_pos_.host_ptr()) = int32_t(pos);
+
+    const uint32_t C = (2u * cfg_.ssm_k_heads + cfg_.ssm_v_heads) * cfg_.ssm_state_size;
+    const uint32_t hc_dim = cfg_.hc * cfg_.n_embd;
+    HcParams hp{cfg_.n_embd, cfg_.hc, cfg_.hc_lr, cfg_.rms_eps};
+
+    uint32_t gdn_idx = 0, qsa_idx = 0;
+    for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        const bool is_qsa = (l % cfg_.qsa_interval) == (cfg_.qsa_interval - 1u);
+
+        // Before Layer 1: collect SSD PLE rows, dequant IQ4_NL -> buf_ple_emb_, run PLE residual update
+        if (l == 1) {
+            std::string perr;
+            ple_reader_.collect(ple_ticket, perr);
+            auto* pe = static_cast<float*>(buf_ple_emb_.host_ptr());
+            for (uint32_t h = 0; h < 16u; ++h) {
+                dequant_iq4_nl_row(ple_raw + h * 72u, pe + h * cfg_.ple_dim, cfg_.ple_dim);
+            }
+            stream_->begin();
+            run_bf16_gemv("blk.1.ple_key.weight", buf_ple_emb_, buf_ple_key_);
+            run_bf16_gemv("blk.1.ple_value.weight", buf_ple_emb_, buf_ple_val_);
+            stream_->memory_barrier();
+            stream_->dispatch(p_ple_gate_, {cfg_.hc, 1, 1}, {256, 1, 1},
+                              {{&buf_ple_key_, 0, 0},
+                               {&buf_R_, 0, 1},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_norm_key.weight").offset, 2},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_norm_query.weight").offset, 3},
+                               {&buf_ple_gate_, 0, 4}},
+                              {{&hp, sizeof(hp), 5}});
+            stream_->memory_barrier();
+            stream_->dispatch(p_ple_norm_conv_, {cfg_.hc, 1, 1}, {256, 1, 1},
+                              {{&buf_R_, 0, 0},
+                               {&buf_ple_val_, 0, 1},
+                               {&buf_ple_gate_, 0, 2},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_norm_conv.weight").offset, 3},
+                               {&buf_dense_, dense_map_.at("blk.1.ple_conv1d.weight").offset, 4},
+                               {&ple_hist_, 0, 5}},
+                              {{&hp, sizeof(hp), 6}});
+            stream_->memory_barrier();
+        } else {
+            stream_->begin();
+        }
+
+        // ---- Half 1: Attention / GDN mixer ----
+        run_hc_read(pfx + "hc_attn_", /*compute_inject=*/true, buf_inj_);
+
+        if (!is_qsa) {
+            // GDN layer
+            run_i8_gemv(pfx + "attn_qkv.weight", buf_mixed_, buf_qkv_);
+            run_i8_gemv(pfx + "attn_gate.weight", buf_mixed_, buf_z_);
+            run_bf16_gemv(pfx + "ssm_alpha.weight", buf_mixed_, buf_alpha_);
+            run_bf16_gemv(pfx + "ssm_beta.weight", buf_mixed_, buf_beta_);
+            stream_->memory_barrier();
+
+            uint32_t commit = 1u;
+            stream_->dispatch(p_gdn_conv_, {(C + 127u) / 128u, 1, 1}, {128, 1, 1},
+                              {{&buf_qkv_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_conv1d.weight").offset, 1},
+                               {&gdn_conv_hist_[gdn_idx], 0, 2},
+                               {&buf_h_, 0, 3}},
+                              {{&C, sizeof(C), 4}, {&commit, sizeof(commit), 5}});
+            stream_->dispatch(p_gdn_ab_, {1, 1, 1}, {32, 1, 1},
+                              {{&buf_alpha_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_dt.bias").offset, 1},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_a").offset, 2},
+                               {&buf_decay_, 0, 3},
+                               {&buf_beta_, 0, 4}},
+                              {{&cfg_.ssm_v_heads, sizeof(cfg_.ssm_v_heads), 5}});
+            stream_->memory_barrier();
+
+            GdnDecodeParams gp{cfg_.ssm_k_heads, cfg_.ssm_v_heads, cfg_.ssm_state_size, C, cfg_.rms_eps, 0};
+            stream_->dispatch(p_gdn_rec_, {cfg_.ssm_v_heads, 1, 1}, {128, 1, 1},
+                              {{&gdn_state_[gdn_idx], 0, 0},
+                               {&buf_h_, 0, 1},
+                               {&buf_decay_, 0, 2},
+                               {&buf_beta_, 0, 3},
+                               {&buf_z_, 0, 4},
+                               {&buf_dense_, dense_map_.at(pfx + "ssm_norm.weight").offset, 5},
+                               {&buf_y_, 0, 6}},
+                              {{&gp, sizeof(gp), 7}});
+            stream_->memory_barrier();
+            run_i8_gemv(pfx + "ssm_out.weight", buf_y_, buf_bo_);
+            ++gdn_idx;
+        } else {
+            // QSA layer (NVFP4 4-bit KV cache)
+            run_i8_gemv(pfx + "attn_q.weight", buf_mixed_, buf_qfull_);
+            run_i8_gemv(pfx + "attn_k.weight", buf_mixed_, buf_kcur_);
+            run_i8_gemv(pfx + "attn_v.weight", buf_mixed_, buf_vcur_);
+            stream_->memory_barrier();
+
+            SplitParams sp{cfg_.n_head, cfg_.head_dim};
+            stream_->dispatch(p_qsa_split_, {(cfg_.n_head * cfg_.head_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
+                              {{&buf_qfull_, 0, 0}, {&buf_qcur_, 0, 1}, {&buf_qgate_, 0, 2}},
+                              {{&sp, sizeof(sp), 3}});
+            stream_->memory_barrier();
+
+            // RMSNorm Q & K
+            RmsNormParams rq{cfg_.n_head, cfg_.head_dim, cfg_.rms_eps};
+            RmsNormParams rk{cfg_.n_head_kv, cfg_.head_dim, cfg_.rms_eps};
+            stream_->dispatch(p_rmsnorm_, {(cfg_.n_head + 3u) / 4u, 1, 1}, {128, 1, 1},
+                              {{&buf_qcur_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "attn_q_norm.weight").offset, 1},
+                               {&buf_qcur_, 0, 2}},
+                              {{&rq, sizeof(rq), 3}});
+            stream_->dispatch(p_rmsnorm_, {(cfg_.n_head_kv + 3u) / 4u, 1, 1}, {128, 1, 1},
+                              {{&buf_kcur_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "attn_k_norm.weight").offset, 1},
+                               {&buf_kcur_, 0, 2}},
+                              {{&rk, sizeof(rk), 3}});
+            stream_->memory_barrier();
+
+            // Partial NeoX RoPE (table-driven FP64)
+            RopeParams rpq{1, cfg_.n_head, cfg_.head_dim, cfg_.rope_dim, cfg_.rope_theta};
+            RopeParams rpk{1, cfg_.n_head_kv, cfg_.head_dim, cfg_.rope_dim, cfg_.rope_theta};
+            stream_->dispatch(p_rope_tab_, {1, cfg_.n_head, 1}, {cfg_.rope_dim / 2u, 1, 1},
+                              {{&buf_qcur_, 0, 0}, {&buf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
+                              {{&rpq, sizeof(rpq), 4}});
+            stream_->dispatch(p_rope_tab_, {1, cfg_.n_head_kv, 1}, {cfg_.rope_dim / 2u, 1, 1},
+                              {{&buf_kcur_, 0, 0}, {&buf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
+                              {{&rpk, sizeof(rpk), 4}});
+            stream_->memory_barrier();
+
+            // Append K, V to NVFP4 4-bit KV cache
+            stream_->dispatch(p_kv_append_fp4_, {cfg_.n_head_kv, 1, 1}, {256, 1, 1},
+                              {{&buf_kcur_, 0, 0}, {&buf_vcur_, 0, 1},
+                               {&qsa_k_fp4_[qsa_idx], 0, 2}, {&qsa_v_fp4_[qsa_idx], 0, 3}},
+                              {{&pos, sizeof(pos), 4}, {&cfg_.n_head_kv, sizeof(cfg_.n_head_kv), 5}});
+            stream_->memory_barrier();
+
+            // GQA decode attention over NVFP4 KV cache + sigmoid gate
+            QsaDecodeParams qp{cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, pos + 1u,
+                               1.0f / std::sqrt(float(cfg_.head_dim))};
+            stream_->dispatch(p_qsa_attn_fp4_, {cfg_.n_head, 1, 1}, {256, 1, 1},
+                              {{&buf_qcur_, 0, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
+                               {&buf_qgate_, 0, 3}, {&buf_attn_, 0, 4}},
+                              {{&qp, sizeof(qp), 5}});
+            stream_->memory_barrier();
+            run_i8_gemv(pfx + "attn_output.weight", buf_attn_, buf_bo_);
+            ++qsa_idx;
+        }
+        stream_->memory_barrier();
+
+        // Residual write after mixer
+        stream_->dispatch(p_hc_write_, {(hc_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&buf_R_, 0, 0}, {&buf_bo_, 0, 1}, {&buf_inj_, 0, 2}},
+                          {{&hp, sizeof(hp), 3}});
+        stream_->memory_barrier();
+
+        // ---- Half 2: MoE (HC read -> Router -> Shared Expert + Top-8 STQ-PAIR1 Routed Experts) ----
+        run_hc_read(pfx + "hc_ffn_", /*compute_inject=*/true, buf_inj2_);
+
+        // Router logits (BF16) -> Top-8 selection
+        run_bf16_gemv(pfx + "ffn_gate_inp.weight", buf_mixed_, buf_router_logits_);
+        // Shared expert (i8 gate/up/down + bf16 scalar gate)
+        run_i8_gemv(pfx + "ffn_gate_shexp.weight", buf_mixed_, buf_sh_gate_);
+        run_i8_gemv(pfx + "ffn_up_shexp.weight", buf_mixed_, buf_sh_up_);
+        run_bf16_gemv(pfx + "ffn_gate_inp_shexp.weight", buf_mixed_, buf_sh_scalar_);
+        stream_->memory_barrier();
+
+        RouterParams rp{cfg_.n_expert, cfg_.n_expert_used, 1u};
+        stream_->dispatch(p_moe_router_, {1, 1, 1}, {256, 1, 1},
+                          {{&buf_router_logits_, 0, 0}, {&buf_top_ids_, 0, 1}, {&buf_top_w_, 0, 2}},
+                          {{&rp, sizeof(rp), 3}});
+        SwigluParams sp{cfg_.n_ff};
+        stream_->dispatch(p_swiglu_, {(cfg_.n_ff / 4u + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&buf_sh_gate_, 0, 0}, {&buf_sh_up_, 0, 1}, {&buf_sh_h_, 0, 2}},
+                          {{&sp, sizeof(sp), 3}});
+        stream_->memory_barrier();
+        run_i8_gemv(pfx + "ffn_down_shexp.weight", buf_sh_h_, buf_sh_out_);
+
+        // Sync to read top-8 expert IDs on host (UMA: zero-copy read directly from buf_top_ids_)
+        stream_->commit_and_wait();
+        const auto* top_ids = static_cast<const int32_t*>(buf_top_ids_.host_ptr());
+
+        // Dispatch all 8 selected STQ-PAIR1 experts + combine + HC residual write in 1 command buffer
+        stream_->begin();
+        for (uint32_t k = 0; k < cfg_.n_expert_used; ++k) {
+            run_stq_expert(l, uint32_t(top_ids[k]), k);
+        }
+        MoeCombineParams mcp{cfg_.n_embd, cfg_.n_expert_used};
+        stream_->dispatch(p_moe_combine_, {(cfg_.n_embd + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&buf_exp_parts_, 0, 0}, {&buf_top_w_, 0, 1},
+                           {&buf_sh_out_, 0, 2}, {&buf_sh_scalar_, 0, 3}, {&buf_bo_, 0, 4}},
+                          {{&mcp, sizeof(mcp), 5}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_hc_write_, {(hc_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&buf_R_, 0, 0}, {&buf_bo_, 0, 1}, {&buf_inj2_, 0, 2}},
+                          {{&hp, sizeof(hp), 3}});
+        stream_->commit_and_wait();
+    }
+
+    if (!compute_logits) return -1;
+
+    // 3. Final output_hc mix + head_i8 (248320 x 2048 INT8 GEMV)
+    stream_->begin();
+    run_hc_read("output_hc_", /*compute_inject=*/false, buf_inj_);
+    GemvParams head_p{cfg_.vocab_size, cfg_.n_embd, 1.0f};
+    stream_->dispatch(p_gemv_i8_, {(cfg_.vocab_size + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&buf_head_i8_, 0, 0},
+                       {&buf_head_i8_, head_scales_off_, 1},
+                       {&buf_mixed_, 0, 2},
+                       {&buf_logits_, 0, 3}},
+                      {{&head_p, sizeof(head_p), 4}});
+    stream_->commit_and_wait();
+
+    // Greedy argmax on CPU (UMA zero-copy read)
+    const auto* logits = static_cast<const float*>(buf_logits_.host_ptr());
+    int32_t best_id = 0;
+    float best_v = logits[0];
+    for (uint32_t i = 1; i < cfg_.vocab_size; ++i) {
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            best_id = int32_t(i);
+        }
+    }
+    return best_id;
+}
+
+bool Qwen4MetalEngine::generate(const std::string& prompt,
+                                uint32_t max_tokens,
+                                bool greedy,
+                                std::string& output_text,
+                                Qwen4MetalStats& stats,
+                                std::string& err) {
+    (void)greedy;
+    if (!loaded_) { err = "engine not loaded"; return false; }
+
+    std::vector<int32_t> tokens;
+    if (!tok_.encode(prompt, /*parse_special=*/true, {}, {}, tokens, err)) return false;
+    if (tokens.empty()) { err = "empty prompt"; return false; }
+
+    reset_state();
+    stats = Qwen4MetalStats{};
+    stats.prompt_tokens = uint32_t(tokens.size());
+    stats.gpu_allocated_bytes = dev_->current_allocated_bytes();
+
+    // Prefill token-by-token (Phase 2 baseline; Phase 3 will batch with NAX GEMM)
+    const auto t_pre0 = std::chrono::steady_clock::now();
+    int32_t next_tok = -1;
+    for (uint32_t i = 0; i < tokens.size(); ++i) {
+        const int32_t prev0 = (i >= 2) ? tokens[i - 2] : -1;
+        const int32_t prev1 = (i >= 1) ? tokens[i - 1] : -1;
+        const bool last = (i + 1 == tokens.size());
+        next_tok = step(tokens[i], prev0, prev1, i, last);
+    }
+    stats.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+
+    // Decode loop
+    output_text.clear();
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    uint32_t pos = uint32_t(tokens.size());
+    int32_t prev0 = (tokens.size() >= 2) ? tokens[tokens.size() - 2] : -1;
+    int32_t prev1 = tokens.back();
+
+    for (uint32_t g = 0; g < max_tokens && pos < cfg_.max_seq; ++g) {
+        if (next_tok == cfg_.eos_token_id || next_tok == cfg_.ple_eos_token_id) break;
+        output_text += tok_.token_bytes(next_tok);
+        std::fwrite(tok_.token_bytes(next_tok).data(), 1, tok_.token_bytes(next_tok).size(), stdout);
+        std::fflush(stdout);
+        ++stats.gen_tokens;
+        if (g + 1 == max_tokens) break;
+
+        const int32_t cur = next_tok;
+        next_tok = step(cur, prev0, prev1, pos, /*compute_logits=*/true);
+        prev0 = prev1;
+        prev1 = cur;
+        ++pos;
+    }
+    stats.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+    return true;
+}
+
+}  // namespace basalt::metal

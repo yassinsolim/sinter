@@ -49,4 +49,52 @@ int main(int argc, char** argv) {
         std::printf("  %-24s %10.2f MiB\n", s.name.c_str(), double(s.bytes) / (1024.0 * 1024.0));
     }
     std::printf("  %-24s %10.2f GiB\n", "TOTAL", double(total_bytes) / (1024.0 * 1024.0 * 1024.0));
+
+    if (!mf.load_meta(err)) {
+        std::fprintf(stderr, "Error loading meta: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("\nMeta top-level keys:\n");
+    for (const auto& [k, v] : mf.meta().members) {
+        std::printf("  %s (type=%d)\n", k.c_str(), int(v.type));
+    }
+    if (const auto* kv = mf.meta().get("gguf_kv")) {
+        std::printf("\nKey gguf_kv fields:\n");
+        for (const char* key : {
+                 "general.architecture", "general.name", "qwen4exp.block_count",
+                 "qwen4exp.embedding_length", "qwen4exp.expert_count", "qwen4exp.expert_used_count",
+                 "qwen4exp.expert_feed_forward_length", "qwen4exp.attention.head_count",
+                 "qwen4exp.attention.head_count_kv", "qwen4exp.attention.key_length",
+                 "qwen4exp.full_attention_interval", "qwen4exp.hyper_connection.count",
+                 "qwen4exp.hyper_connection.low_rank", "qwen4exp.embedding_length_per_layer_input",
+                 "qwen4exp.ssm.state_size", "qwen4exp.ssm.group_count", "qwen4exp.ssm.time_step_rank"}) {
+            if (const auto* v = kv->get(key)) {
+                if (v->is_string()) std::printf("  %-44s = %s\n", key, v->s.c_str());
+                else std::printf("  %-44s = %lld\n", key, (long long)v->i64());
+            }
+        }
+    }
+    std::vector<uint8_t> raw;
+    if (mf.read("experts.layout", raw, err)) {
+        std::printf("\nexperts.layout (first 10 lines):\n");
+        std::string txt(raw.begin(), raw.end());
+        size_t pos = 0;
+        for (int i = 0; i < 10 && pos < txt.size(); ++i) {
+            size_t nl = txt.find('\n', pos);
+            if (nl == std::string::npos) nl = txt.size();
+            std::printf("  %s\n", txt.substr(pos, nl - pos).c_str());
+            pos = nl + 1;
+        }
+    }
+    if (mf.read("dense.index", raw, err)) {
+        std::printf("\ndense.index (first 15 lines):\n");
+        std::string txt(raw.begin(), raw.end());
+        size_t pos = 0;
+        for (int i = 0; i < 15 && pos < txt.size(); ++i) {
+            size_t nl = txt.find('\n', pos);
+            if (nl == std::string::npos) nl = txt.size();
+            std::printf("  %s\n", txt.substr(pos, nl - pos).c_str());
+            pos = nl + 1;
+        }
+    }
 }

@@ -28,7 +28,7 @@ struct DeviceInfo {
 
 class MetalBuffer {
 public:
-    MetalBuffer() = default;
+    MetalBuffer() noexcept;
     ~MetalBuffer();
     MetalBuffer(MetalBuffer&&) noexcept;
     MetalBuffer& operator=(MetalBuffer&&) noexcept;
@@ -69,7 +69,7 @@ struct BytesBinding {
 
 class MetalPipeline {
 public:
-    MetalPipeline() = default;
+    MetalPipeline() noexcept;
     ~MetalPipeline();
     MetalPipeline(MetalPipeline&&) noexcept;
     MetalPipeline& operator=(MetalPipeline&&) noexcept;

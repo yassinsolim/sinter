@@ -41,9 +41,11 @@ if(BASALT_BACKEND STREQUAL "METAL")
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gemm_nax.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/norm_rope.metal
       ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/gdn.metal
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qsa.metal
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/moe_qwen4.metal
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/stq_pair.metal)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qsa.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/moe_qwen4.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/stq_pair.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/kernels/qwen4_ops.metal)
+
   add_library(sinter_metal STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/metal_runtime.mm)
   target_include_directories(sinter_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_options(sinter_metal PRIVATE -fobjc-arc)
@@ -70,6 +72,11 @@ if(BASALT_BACKEND STREQUAL "METAL")
   add_executable(sinter-inspect ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_pack_inspect.cpp)
   target_link_libraries(sinter-inspect PRIVATE sinter_metal model_file tokenizer ple_reader platform)
 
+  add_executable(sinter-run
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_run.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+  target_include_directories(sinter-run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
+  target_link_libraries(sinter-run PRIVATE sinter_metal model_file tokenizer ple_reader platform Threads::Threads)
   if(BUILD_TESTING)
     get_target_property(_sinter_ml_path sinter_metallib SINTER_METALLIB_PATH)
     add_executable(test_metal_kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_kernels.cpp)

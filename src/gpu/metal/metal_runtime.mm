@@ -17,6 +17,7 @@ struct MetalBuffer::Impl {
     size_t size = 0;
 };
 
+MetalBuffer::MetalBuffer() noexcept = default;
 MetalBuffer::MetalBuffer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 MetalBuffer::~MetalBuffer() = default;
 MetalBuffer::MetalBuffer(MetalBuffer&&) noexcept = default;
@@ -48,7 +49,7 @@ void* MetalBuffer::native_handle() const noexcept {
 struct MetalPipeline::Impl {
     id<MTLComputePipelineState> pso = nil;
 };
-
+MetalPipeline::MetalPipeline() noexcept = default;
 MetalPipeline::MetalPipeline(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 MetalPipeline::~MetalPipeline() = default;
 MetalPipeline::MetalPipeline(MetalPipeline&&) noexcept = default;
