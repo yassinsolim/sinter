@@ -29,6 +29,10 @@ struct Qwen4MetalConfig {
     uint32_t n_head_kv = 2;
     uint32_t head_dim = 256;
     uint32_t qsa_interval = 4;
+    uint32_t idx_n_head = 4;
+    uint32_t idx_dim = 128;
+    uint32_t idx_block = 4;
+    uint32_t idx_top_k = 2048;
     uint32_t hc = 4;
     uint32_t hc_lr = 256;
     uint32_t rope_dim = 64;
@@ -140,6 +144,7 @@ private:
     MetalPipeline p_hc_norm_, p_hc_silu_div_, p_hc_mix_gate_, p_hc_write_;
     MetalPipeline p_gdn_conv_, p_gdn_ab_, p_gdn_rec_;
     MetalPipeline p_qsa_split_, p_rmsnorm_, p_rope_tab_, p_kv_append_fp4_, p_qsa_attn_fp4_;
+    MetalPipeline p_qsa_idx_append_, p_qsa_block_scores_, p_qsa_block_topk_, p_qsa_attn_fp4_sel_;
     MetalPipeline p_moe_router_, p_swiglu_, p_moe_combine_;
     MetalPipeline p_stq_had_, p_stq_gemv_;
     MetalPipeline p_stq_b_gu_prep_, p_stq_b_gu_gemv_, p_stq_b_swiglu_, p_stq_b_dn_gemv_, p_stq_b_dn_post_;
@@ -171,6 +176,9 @@ private:
     std::vector<MetalBuffer> gdn_conv_hist_;  // 30 layers x [8192, 3] f32 = 2.8 MiB
     std::vector<MetalBuffer> qsa_k_fp4_;      // 10 layers x [max_seq, 2, 144] u8
     std::vector<MetalBuffer> qsa_v_fp4_;      // 10 layers x [max_seq, 2, 144] u8
+    std::vector<MetalBuffer> qsa_idx_tail_;   // 10 layers x [3, 128] f32
+    std::vector<MetalBuffer> qsa_idx_dead_;   // 10 layers x [128] f32
+    std::vector<MetalBuffer> qsa_idx_pooled_; // 10 layers x [max_blocks, 128] f32
     MetalBuffer ple_hist_;                    // [8192, 9] f32
 
     // Per-token scratch buffers
@@ -178,6 +186,7 @@ private:
     MetalBuffer buf_inj_, buf_inj2_;
     MetalBuffer buf_qkv_, buf_h_, buf_alpha_, buf_beta_, buf_decay_, buf_z_, buf_y_;
     MetalBuffer buf_qfull_, buf_qcur_, buf_qgate_, buf_kcur_, buf_vcur_, buf_attn_;
+    MetalBuffer buf_idx_raw_, buf_q_idx_, buf_idx_scores_, buf_idx_ids_;
     MetalBuffer buf_pos_;
     MetalBuffer buf_router_logits_, buf_top_ids_, buf_top_w_;
     MetalBuffer buf_sh_gate_, buf_sh_up_, buf_sh_h_, buf_sh_out_, buf_sh_scalar_;

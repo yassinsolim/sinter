@@ -963,6 +963,200 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         if (bad) std::exit(1);
         std::printf("[PASS  ] kv4_ue4m3_encode       16/16 byte-exact (ties-to-even, subnorm->norm, exp15)\n");
     }
+
+    // 9. QSA Indexer (append/pool/score/radix top-k) + selected-ID attention beyond 2051-token boundary (n_kv=2307)
+    {
+        struct QsaIdxAppendParams { uint32_t pos; float eps; };
+        struct QsaIdxScoreParams  { uint32_t n_kv, n_bid, width; };
+        struct QsaDecodeParams    { uint32_t n_q_heads, n_kv_heads, head_dim, seq_len; float scale; };
+
+        const uint32_t n_kv = 2307;              // > 2051 (576 full blocks + 3-cell incomplete tail!)
+        const uint32_t n_bid = n_kv / 4u;        // 576
+        const uint32_t width = 2051u;            // idx_top_k(2048) + R(4) - 1
+        const uint32_t max_blocks = n_bid + 2u;
+        const uint32_t idx_dim = 128u, idx_h = 4u, rope_dim = 64u;
+        const float eps = 1e-6f;
+
+        auto cos_buf    = dev.alloc(size_t(n_kv) * 32u * sizeof(float));
+        auto sin_buf    = dev.alloc(size_t(n_kv) * 32u * sizeof(float));
+        auto gamma_buf  = dev.alloc(idx_dim * sizeof(float));
+        auto raw_buf    = dev.alloc(idx_dim * sizeof(float));
+        auto tail_buf   = dev.alloc(3u * idx_dim * sizeof(float));
+        auto dead_buf   = dev.alloc(idx_dim * sizeof(float));
+        auto pooled_buf = dev.alloc(size_t(max_blocks) * idx_dim * sizeof(float));
+        auto qidx_buf   = dev.alloc(idx_h * idx_dim * sizeof(float));
+        auto scores_buf = dev.alloc(size_t(max_blocks) * sizeof(float));
+        auto ids_buf    = dev.alloc(width * sizeof(int32_t));
+
+        auto* ctab = static_cast<float*>(cos_buf.host_ptr());
+        auto* stab = static_cast<float*>(sin_buf.host_ptr());
+        for (uint32_t p = 0; p < n_kv; ++p) {
+            for (uint32_t i = 0; i < 32u; ++i) {
+                const double ang = double(p) * std::pow(1e7, -double(2u * i) / double(rope_dim));
+                ctab[size_t(p) * 32u + i] = float(std::cos(ang));
+                stab[size_t(p) * 32u + i] = float(std::sin(ang));
+            }
+        }
+        std::mt19937 rng(404);
+        std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+        auto* gamma = static_cast<float*>(gamma_buf.host_ptr());
+        auto* qidx  = static_cast<float*>(qidx_buf.host_ptr());
+        for (uint32_t d = 0; d < idx_dim; ++d) gamma[d] = 0.5f + 0.5f * uf(rng);
+        for (uint32_t i = 0; i < idx_h * idx_dim; ++i) qidx[i] = uf(rng);
+
+        // Stream all 2307 raw keys through qsa_indexer_append_f32 and simultaneously build CPU oracle
+        auto pso_app = dev.get_pipeline("qsa_indexer_append_f32");
+        auto pso_sc  = dev.get_pipeline("qsa_block_scores_f32");
+        auto pso_tk  = dev.get_pipeline("qsa_block_topk_f32");
+        std::vector<float> cpu_tail(3u * idx_dim, 0.0f), cpu_dead(idx_dim, 0.0f);
+        std::vector<float> cpu_pooled(size_t(max_blocks) * idx_dim, 0.0f);
+
+        auto* raw_h = static_cast<float*>(raw_buf.host_ptr());
+        for (uint32_t pos = 0; pos < n_kv; ++pos) {
+            for (uint32_t d = 0; d < idx_dim; ++d) raw_h[d] = uf(rng);
+            // GPU append
+            QsaIdxAppendParams iap{pos, eps};
+            stream.begin();
+            stream.dispatch(pso_app, {1, 1, 1}, {128, 1, 1},
+                            {{&raw_buf, 0, 0}, {&gamma_buf, 0, 1}, {&cos_buf, 0, 2}, {&sin_buf, 0, 3},
+                             {&tail_buf, 0, 4}, {&dead_buf, 0, 5}, {&pooled_buf, 0, 6}},
+                            {{&iap, sizeof(iap), 7}});
+            stream.commit_and_wait();
+
+            // CPU reference (exact match to native_qsa_indexer_body.inc)
+            const uint32_t slot = pos & 3u;
+            std::vector<float> inc(idx_dim);
+            for (uint32_t d = 0; d < idx_dim; ++d) {
+                // Round through IEEE-754 f16 using Metal's half semantics (using __fp16)
+                inc[d] = float(static_cast<__fp16>(raw_h[d]));
+                if (slot < 3u) cpu_tail[slot * idx_dim + d] = inc[d];
+            }
+            if (pos == 0u || slot == 3u) {
+                std::vector<float> mean(idx_dim), vals(idx_dim);
+                double ss = 0.0;
+                for (uint32_t d = 0; d < idx_dim; ++d) {
+                    float s = (pos == 0u) ? inc[d] : cpu_tail[d];
+                    for (uint32_t j = 1u; j < 4u; ++j)
+                        s += (pos == 0u || j == 3u) ? inc[d] : cpu_tail[j * idx_dim + d];
+                    mean[d] = s * 0.25f;
+                    ss += double(mean[d]) * double(mean[d]);
+                }
+                const float sc = 1.0f / std::sqrt(float(ss / double(idx_dim)) + eps);
+                for (uint32_t d = 0; d < idx_dim; ++d) vals[d] = sc * mean[d] * gamma[d];
+                const uint32_t b = pos >> 2;
+                const uint32_t rp = (pos == 0u) ? 0u : (4u * b);
+                for (uint32_t d = 0; d < idx_dim; ++d) {
+                    float y = vals[d];
+                    if (d < 64u) {
+                        const uint32_t pair = d & 31u;
+                        const float c = ctab[size_t(rp) * 32u + pair];
+                        const float s = stab[size_t(rp) * 32u + pair];
+                        y = (d < 32u) ? (vals[pair] * c - vals[pair + 32u] * s)
+                                      : (vals[pair] * s + vals[pair + 32u] * c);
+                    }
+                    cpu_pooled[size_t(b) * idx_dim + d] = y;
+                    if (pos == 0u) cpu_dead[d] = y;
+                    else cpu_pooled[size_t(b + 1u) * idx_dim + d] = cpu_dead[d];
+                }
+            }
+        }
+
+        // Score blocks + radix top-k on GPU
+        QsaIdxScoreParams isp{n_kv, n_bid, width};
+        stream.begin();
+        stream.dispatch(pso_sc, {(n_bid + 1u + 3u) / 4u, 1, 1}, {128, 1, 1},
+                        {{&pooled_buf, 0, 0}, {&dead_buf, 0, 1}, {&qidx_buf, 0, 2}, {&scores_buf, 0, 3}},
+                        {{&isp, sizeof(isp), 4}});
+        stream.memory_barrier();
+        stream.dispatch(pso_tk, {1, 1, 1}, {256, 1, 1},
+                        {{&scores_buf, 0, 0}, {&ids_buf, 0, 1}},
+                        {{&isp, sizeof(isp), 2}});
+        stream.commit_and_wait();
+
+        // CPU reference scores + exact cell selection (ties by lowest cell index, output ascending)
+        std::vector<float> cpu_scores(n_bid + 1u, 0.0f);
+        for (uint32_t b = 0; b <= n_bid; ++b) {
+            const float* key = (b == n_bid) ? cpu_dead.data() : (cpu_pooled.data() + size_t(b) * idx_dim);
+            float sc = 0.0f;
+            for (uint32_t h = 0; h < idx_h; ++h) {
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < idx_dim; ++d) dot += key[d] * qidx[h * idx_dim + d];
+                if (dot > 0.0f) sc += dot;
+            }
+            if (b == n_bid && (n_kv & 3u) != 0u) sc += 1e9f;
+            cpu_scores[b] = sc;
+        }
+        check_err("qsa_block_scores(2307)", static_cast<const float*>(scores_buf.host_ptr()),
+                  cpu_scores.data(), n_bid + 1u, 1e-4f);
+
+        // Compute exact reference top-width cell IDs from GPU scores (to isolate radix top-k exactness)
+        const auto* gpu_scores = static_cast<const float*>(scores_buf.host_ptr());
+        std::vector<uint32_t> cells(n_kv);
+        for (uint32_t i = 0; i < n_kv; ++i) cells[i] = i;
+        std::stable_sort(cells.begin(), cells.end(), [&](uint32_t a, uint32_t b) {
+            const float sa = gpu_scores[a / 4u], sb = gpu_scores[b / 4u];
+            if (sa != sb) return sa > sb;
+            return a < b;
+        });
+        cells.resize(width);
+        std::sort(cells.begin(), cells.end());
+
+        const auto* got_ids = static_cast<const int32_t*>(ids_buf.host_ptr());
+        for (uint32_t i = 0; i < width; ++i) {
+            if (got_ids[i] != int32_t(cells[i])) {
+                std::printf("[FAIL  ] qsa_block_topk(2307) mismatch at %u: got=%d want=%u\n", i, got_ids[i], cells[i]);
+                std::exit(1);
+            }
+        }
+        // Verify incomplete tail cells (2304, 2305, 2306) are ALL selected at the end
+        if (got_ids[width - 3] != 2304 || got_ids[width - 2] != 2305 || got_ids[width - 1] != 2306) {
+            std::printf("[FAIL  ] qsa_block_topk(2307) missing incomplete tail cells\n");
+            std::exit(1);
+        }
+        std::printf("[PASS  ] qsa_block_topk(2307)   2051/2051 exact IDs ascending + 3-cell tail preserved\n");
+
+        // Verify qsa_decode_attn_fp4kv_sel attends ONLY the selected IDs (not unselected cells!)
+        const uint32_t nq = 16, nkv = 2, D = 256;
+        auto q_buf = dev.alloc(nq * D * sizeof(float));
+        auto g_buf = dev.alloc(nq * D * sizeof(float));
+        auto o_sel = dev.alloc(nq * D * sizeof(float));
+        auto o_cmp = dev.alloc(nq * D * sizeof(float));
+        auto k_all = dev.alloc(size_t(n_kv) * nkv * 144u);
+        auto v_all = dev.alloc(size_t(n_kv) * nkv * 144u);
+        auto k_cmp = dev.alloc(size_t(width) * nkv * 144u);
+        auto v_cmp = dev.alloc(size_t(width) * nkv * 144u);
+        auto* Q = static_cast<float*>(q_buf.host_ptr());
+        auto* G = static_cast<float*>(g_buf.host_ptr());
+        for (uint32_t i = 0; i < nq * D; ++i) { Q[i] = uf(rng); G[i] = uf(rng); }
+        // Fill k_all/v_all with random valid FP4 bytes (scale byte 0x38 = 1.0)
+        auto* kp = static_cast<uint8_t*>(k_all.host_ptr());
+        auto* vp = static_cast<uint8_t*>(v_all.host_ptr());
+        for (uint32_t t = 0; t < n_kv * nkv; ++t) {
+            for (uint32_t b = 0; b < 128; ++b) { kp[t * 144 + b] = uint8_t(rng() & 0xFFu); vp[t * 144 + b] = uint8_t(rng() & 0xFFu); }
+            for (uint32_t g = 0; g < 16; ++g)  { kp[t * 144 + 128 + g] = 0x38; vp[t * 144 + 128 + g] = 0x38; }
+        }
+        // Compact the exact selected IDs into k_cmp/v_cmp so dense qsa_decode_attn_fp4kv on k_cmp == sparse sel on k_all!
+        auto* kcp = static_cast<uint8_t*>(k_cmp.host_ptr());
+        auto* vcp = static_cast<uint8_t*>(v_cmp.host_ptr());
+        for (uint32_t i = 0; i < width; ++i) {
+            const uint32_t src = uint32_t(got_ids[i]);
+            std::memcpy(kcp + size_t(i) * nkv * 144u, kp + size_t(src) * nkv * 144u, nkv * 144u);
+            std::memcpy(vcp + size_t(i) * nkv * 144u, vp + size_t(src) * nkv * 144u, nkv * 144u);
+        }
+        auto pso_sel = dev.get_pipeline("qsa_decode_attn_fp4kv_sel");
+        auto pso_den = dev.get_pipeline("qsa_decode_attn_fp4kv");
+        QsaDecodeParams qp{nq, nkv, D, width, 1.0f / std::sqrt(float(D))};
+        stream.begin();
+        stream.dispatch(pso_sel, {nq, 1, 1}, {256, 1, 1},
+                        {{&q_buf, 0, 0}, {&k_all, 0, 1}, {&v_all, 0, 2}, {&ids_buf, 0, 3}, {&g_buf, 0, 4}, {&o_sel, 0, 5}},
+                        {{&qp, sizeof(qp), 6}});
+        stream.dispatch(pso_den, {nq, 1, 1}, {256, 1, 1},
+                        {{&q_buf, 0, 0}, {&k_cmp, 0, 1}, {&v_cmp, 0, 2}, {&g_buf, 0, 3}, {&o_cmp, 0, 4}},
+                        {{&qp, sizeof(qp), 5}});
+        stream.commit_and_wait();
+        check_err("qsa_decode_attn_fp4kv_sel", static_cast<const float*>(o_sel.host_ptr()),
+                  static_cast<const float*>(o_cmp.host_ptr()), nq * D, 1e-6f);
+    }
 }
 
 void run_all_qwen4(MetalDevice& dev, MetalStream& stream) { test_qwen4_ops(dev, stream); }

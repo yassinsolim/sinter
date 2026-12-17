@@ -87,6 +87,8 @@ struct RmsNormParams    { uint32_t rows, cols; float eps; };
 struct RopeParams       { uint32_t n_tokens, n_heads, head_dim, rope_dim; float theta; };
 struct GdnDecodeParams  { uint32_t h_k, h_v, S, C; float eps; int32_t gate_act; };
 struct QsaDecodeParams  { uint32_t n_q_heads, n_kv_heads, head_dim, seq_len; float scale; };
+struct QsaIdxAppendParams { uint32_t pos; float eps; };
+struct QsaIdxScoreParams  { uint32_t n_kv, n_bid, width; };
 struct ExpertDesc {
     uint64_t gate_off;
     uint64_t up_off;
@@ -142,8 +144,10 @@ void Qwen4MetalEngine::unload() {
     gdn_conv_hist_.clear();
     qsa_k_fp4_.clear();
     qsa_v_fp4_.clear();
+    qsa_idx_tail_.clear();
+    qsa_idx_dead_.clear();
+    qsa_idx_pooled_.clear();
     ple_hist_ = {};
-    stream_.reset();
     dev_.reset();
     loaded_ = false;
 }
@@ -308,6 +312,10 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_rope_tab_      = dev_->get_pipeline("rope_partial_tab_f32");
     p_kv_append_fp4_ = dev_->get_pipeline("kv_append_fp4");
     p_qsa_attn_fp4_  = dev_->get_pipeline("qsa_decode_attn_fp4kv");
+    p_qsa_idx_append_   = dev_->get_pipeline("qsa_indexer_append_f32");
+    p_qsa_block_scores_ = dev_->get_pipeline("qsa_block_scores_f32");
+    p_qsa_block_topk_   = dev_->get_pipeline("qsa_block_topk_f32");
+    p_qsa_attn_fp4_sel_ = dev_->get_pipeline("qsa_decode_attn_fp4kv_sel");
     p_moe_router_    = dev_->get_pipeline("moe_router_topk_f32");
     p_swiglu_        = dev_->get_pipeline("swiglu_f32");
     p_moe_combine_   = dev_->get_pipeline("moe_combine_f32");
@@ -383,11 +391,15 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
 
     // 10. Allocate persistent state (GDN states, QSA NVFP4 KV cache, PLE conv history)
     const uint32_t C = (2u * cfg_.ssm_k_heads + cfg_.ssm_v_heads) * cfg_.ssm_state_size;  // 8192
+    const uint32_t max_blocks = (cfg_.max_seq / cfg_.idx_block) + 2u;
     for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if ((l % cfg_.qsa_interval) == (cfg_.qsa_interval - 1u)) {
             const size_t kv_bytes = size_t(cfg_.max_seq) * cfg_.n_head_kv * 144u;
             qsa_k_fp4_.push_back(dev_->alloc(kv_bytes));
             qsa_v_fp4_.push_back(dev_->alloc(kv_bytes));
+            qsa_idx_tail_.push_back(dev_->alloc(size_t(cfg_.idx_block - 1u) * cfg_.idx_dim * sizeof(float)));
+            qsa_idx_dead_.push_back(dev_->alloc(size_t(cfg_.idx_dim) * sizeof(float)));
+            qsa_idx_pooled_.push_back(dev_->alloc(size_t(max_blocks) * cfg_.idx_dim * sizeof(float)));
         } else {
             gdn_state_.push_back(dev_->alloc(size_t(cfg_.ssm_state_size) * cfg_.ssm_v_heads * cfg_.ssm_state_size * sizeof(float)));
             gdn_conv_hist_.push_back(dev_->alloc(size_t(C) * 3u * sizeof(float)));
@@ -418,6 +430,10 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     buf_qcur_   = dev_->alloc(cfg_.n_head * cfg_.head_dim * sizeof(float));
     buf_qgate_  = dev_->alloc(cfg_.n_head * cfg_.head_dim * sizeof(float));
     buf_kcur_   = dev_->alloc(cfg_.n_head_kv * cfg_.head_dim * sizeof(float));
+    buf_idx_raw_    = dev_->alloc(cfg_.idx_dim * sizeof(float));
+    buf_q_idx_      = dev_->alloc(cfg_.idx_n_head * cfg_.idx_dim * sizeof(float));
+    buf_idx_scores_ = dev_->alloc(size_t(max_blocks) * sizeof(float));
+    buf_idx_ids_    = dev_->alloc(size_t(cfg_.idx_top_k + cfg_.idx_block - 1u) * sizeof(int32_t));
     buf_vcur_   = dev_->alloc(cfg_.n_head_kv * cfg_.head_dim * sizeof(float));
     buf_attn_   = dev_->alloc(cfg_.n_head * cfg_.head_dim * sizeof(float));
     buf_pos_    = dev_->alloc(sizeof(int32_t));
@@ -742,11 +758,25 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
             run_i8_gemv(pfx + "ssm_out.weight", buf_y_, buf_bo_);
             ++gdn_idx;
         } else {
-            // QSA layer (NVFP4 4-bit KV cache)
+            // QSA layer (NVFP4 4-bit KV cache + Query-Sparse Indexer top-2051 selection)
+            run_bf16_gemv(pfx + "indexer.k_proj.weight", buf_mixed_, buf_idx_raw_);
+            run_bf16_gemv(pfx + "indexer.q_proj.weight", buf_mixed_, buf_q_idx_);
             run_i8_gemv(pfx + "attn_q.weight", buf_mixed_, buf_qfull_);
             run_i8_gemv(pfx + "attn_k.weight", buf_mixed_, buf_kcur_);
             run_i8_gemv(pfx + "attn_v.weight", buf_mixed_, buf_vcur_);
             stream_->memory_barrier();
+
+            // Indexer key append (pools every 4 cells, RMSNorm + gamma + RoPE at block start)
+            QsaIdxAppendParams iap{pos, cfg_.rms_eps};
+            stream_->dispatch(p_qsa_idx_append_, {1, 1, 1}, {128, 1, 1},
+                              {{&buf_idx_raw_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "indexer.k_norm.weight").offset, 1},
+                               {&buf_cos_tab_, 0, 2},
+                               {&buf_sin_tab_, 0, 3},
+                               {&qsa_idx_tail_[qsa_idx], 0, 4},
+                               {&qsa_idx_dead_[qsa_idx], 0, 5},
+                               {&qsa_idx_pooled_[qsa_idx], 0, 6}},
+                              {{&iap, sizeof(iap), 7}});
 
             SplitParams sp{cfg_.n_head, cfg_.head_dim};
             stream_->dispatch(p_qsa_split_, {(cfg_.n_head * cfg_.head_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
@@ -754,9 +784,10 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
                               {{&sp, sizeof(sp), 3}});
             stream_->memory_barrier();
 
-            // RMSNorm Q & K
+            // RMSNorm Q, K, and indexer Q
             RmsNormParams rq{cfg_.n_head, cfg_.head_dim, cfg_.rms_eps};
             RmsNormParams rk{cfg_.n_head_kv, cfg_.head_dim, cfg_.rms_eps};
+            RmsNormParams riq{cfg_.idx_n_head, cfg_.idx_dim, cfg_.rms_eps};
             stream_->dispatch(p_rmsnorm_, {(cfg_.n_head + 3u) / 4u, 1, 1}, {128, 1, 1},
                               {{&buf_qcur_, 0, 0},
                                {&buf_dense_, dense_map_.at(pfx + "attn_q_norm.weight").offset, 1},
@@ -767,17 +798,26 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
                                {&buf_dense_, dense_map_.at(pfx + "attn_k_norm.weight").offset, 1},
                                {&buf_kcur_, 0, 2}},
                               {{&rk, sizeof(rk), 3}});
+            stream_->dispatch(p_rmsnorm_, {(cfg_.idx_n_head + 3u) / 4u, 1, 1}, {128, 1, 1},
+                              {{&buf_q_idx_, 0, 0},
+                               {&buf_dense_, dense_map_.at(pfx + "indexer.q_norm.weight").offset, 1},
+                               {&buf_q_idx_, 0, 2}},
+                              {{&riq, sizeof(riq), 3}});
             stream_->memory_barrier();
 
-            // Partial NeoX RoPE (table-driven FP64)
+            // Partial NeoX RoPE (table-driven FP64) on Q, K, and indexer Q
             RopeParams rpq{1, cfg_.n_head, cfg_.head_dim, cfg_.rope_dim, cfg_.rope_theta};
             RopeParams rpk{1, cfg_.n_head_kv, cfg_.head_dim, cfg_.rope_dim, cfg_.rope_theta};
+            RopeParams rpiq{1, cfg_.idx_n_head, cfg_.idx_dim, cfg_.rope_dim, cfg_.rope_theta};
             stream_->dispatch(p_rope_tab_, {1, cfg_.n_head, 1}, {cfg_.rope_dim / 2u, 1, 1},
                               {{&buf_qcur_, 0, 0}, {&buf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
                               {{&rpq, sizeof(rpq), 4}});
             stream_->dispatch(p_rope_tab_, {1, cfg_.n_head_kv, 1}, {cfg_.rope_dim / 2u, 1, 1},
                               {{&buf_kcur_, 0, 0}, {&buf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
                               {{&rpk, sizeof(rpk), 4}});
+            stream_->dispatch(p_rope_tab_, {1, cfg_.idx_n_head, 1}, {cfg_.rope_dim / 2u, 1, 1},
+                              {{&buf_q_idx_, 0, 0}, {&buf_pos_, 0, 1}, {&buf_cos_tab_, 0, 2}, {&buf_sin_tab_, 0, 3}},
+                              {{&rpiq, sizeof(rpiq), 4}});
             stream_->memory_barrier();
 
             // Append K, V to NVFP4 4-bit KV cache
@@ -787,13 +827,39 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
                               {{&pos, sizeof(pos), 4}, {&cfg_.n_head_kv, sizeof(cfg_.n_head_kv), 5}});
             stream_->memory_barrier();
 
-            // GQA decode attention over NVFP4 KV cache + sigmoid gate
-            QsaDecodeParams qp{cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, pos + 1u,
-                               1.0f / std::sqrt(float(cfg_.head_dim))};
-            stream_->dispatch(p_qsa_attn_fp4_, {cfg_.n_head, 1, 1}, {256, 1, 1},
-                              {{&buf_qcur_, 0, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
-                               {&buf_qgate_, 0, 3}, {&buf_attn_, 0, 4}},
-                              {{&qp, sizeof(qp), 5}});
+            // Query-Sparse selection: width = min(n_kv, idx_top_k + idx_block - 1) = min(pos+1, 2051).
+            // Below 2051 tokens, identity attends [0..n_kv-1]; beyond 2051 tokens, indexer selects top-2051 cells!
+            const uint32_t n_kv  = pos + 1u;
+            const uint32_t cap   = cfg_.idx_top_k + cfg_.idx_block - 1u;
+            const uint32_t width = (n_kv < cap) ? n_kv : cap;
+            if (n_kv <= cap) {
+                QsaDecodeParams qp{cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, n_kv,
+                                   1.0f / std::sqrt(float(cfg_.head_dim))};
+                stream_->dispatch(p_qsa_attn_fp4_, {cfg_.n_head, 1, 1}, {256, 1, 1},
+                                  {{&buf_qcur_, 0, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
+                                   {&buf_qgate_, 0, 3}, {&buf_attn_, 0, 4}},
+                                  {{&qp, sizeof(qp), 5}});
+            } else {
+                const uint32_t n_bid = n_kv / cfg_.idx_block;
+                QsaIdxScoreParams isp{n_kv, n_bid, width};
+                stream_->dispatch(p_qsa_block_scores_, {(n_bid + 1u + 3u) / 4u, 1, 1}, {128, 1, 1},
+                                  {{&qsa_idx_pooled_[qsa_idx], 0, 0},
+                                   {&qsa_idx_dead_[qsa_idx], 0, 1},
+                                   {&buf_q_idx_, 0, 2},
+                                   {&buf_idx_scores_, 0, 3}},
+                                  {{&isp, sizeof(isp), 4}});
+                stream_->memory_barrier();
+                stream_->dispatch(p_qsa_block_topk_, {1, 1, 1}, {256, 1, 1},
+                                  {{&buf_idx_scores_, 0, 0}, {&buf_idx_ids_, 0, 1}},
+                                  {{&isp, sizeof(isp), 2}});
+                stream_->memory_barrier();
+                QsaDecodeParams qp{cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, width,
+                                   1.0f / std::sqrt(float(cfg_.head_dim))};
+                stream_->dispatch(p_qsa_attn_fp4_sel_, {cfg_.n_head, 1, 1}, {256, 1, 1},
+                                  {{&buf_qcur_, 0, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
+                                   {&buf_idx_ids_, 0, 3}, {&buf_qgate_, 0, 4}, {&buf_attn_, 0, 5}},
+                                  {{&qp, sizeof(qp), 6}});
+            }
             stream_->memory_barrier();
             run_i8_gemv(pfx + "attn_output.weight", buf_attn_, buf_bo_);
             ++qsa_idx;
