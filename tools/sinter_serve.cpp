@@ -1,18 +1,21 @@
 // tools/sinter_serve.cpp
 // Lightweight, zero-dependency OpenAI-compatible HTTP server for Sinter (Qwen4-35B-A3B Metal 4).
 // Features:
-//   - Starts unloaded (~10 MB idle RSS), auto-loads model on first inference request (~4.5s)
+//   - Starts unloaded (~6 MB idle RSS), auto-loads model on first inference request (~4.5s)
 //   - Automatically unloads and frees all ~12.8 GiB Metal UMA buffers after `--idle-seconds` (default 300s)
-//   - Manual `POST /models/unload` and `GET /health`, `GET /v1/models`, `GET /props`
-//   - `POST /v1/chat/completions` (streaming SSE + non-streaming) and `POST /v1/completions`
-//   - Drops straight into OMP's `llama.cpp` provider discovery on `127.0.0.1:8080` (or custom port)
+//   - Live token-by-token SSE streaming (`stream: true`) with reasoning_content (<think>...</think>) split
+//   - Full sampling parameters: temperature, top_k, top_p, min_p, seed, stop sequences
+//   - Qwen4 XML tool-call prompt formatting (`tools[]`) and response parsing (`<tool_call><function=...>`)
+//   - Drops straight into OMP's `llama.cpp` provider discovery on `127.0.0.1:8080`
 #include "qwen4_metal_engine.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -56,6 +59,43 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+// Re-serialize a basalt::core::Json value to JSON text (for tool parameter schemas & arguments).
+std::string json_stringify(const basalt::core::Json& j) {
+    using T = basalt::core::Json::Type;
+    switch (j.type) {
+        case T::Null:   return "null";
+        case T::Bool:   return j.b ? "true" : "false";
+        case T::Int:    return j.neg ? ("-" + std::to_string(j.u)) : std::to_string(j.u);
+        case T::Float: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", j.f);
+            return buf;
+        }
+        case T::String: return "\"" + json_escape(j.s) + "\"";
+        case T::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < j.items.size(); ++i) {
+                if (i) out += ",";
+                out += json_stringify(j.items[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case T::Object: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& [k, v] : j.members) {
+                if (!first) out += ",";
+                first = false;
+                out += "\"" + json_escape(k) + "\":" + json_stringify(v);
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+
 bool send_all(int fd, const void* data, size_t n) {
     const auto* p = static_cast<const uint8_t*>(data);
     size_t sent = 0;
@@ -78,7 +118,6 @@ void send_http(int fd, int code, const char* status, const char* ctype, const st
     send_all(fd, s.data(), s.size());
 }
 
-// Parse one HTTP/1.1 request (headers + Content-Length body)
 bool read_http_request(int fd, std::string& method, std::string& path, std::string& body) {
     std::string raw;
     char buf[8192];
@@ -93,7 +132,6 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     const std::string hdrs = raw.substr(0, header_end);
     body = raw.substr(header_end + 4);
 
-    // Request line
     const size_t rl_end = hdrs.find("\r\n");
     const std::string rl = hdrs.substr(0, rl_end);
     std::istringstream iss(rl);
@@ -101,7 +139,6 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     const size_t q = path.find('?');
     if (q != std::string::npos) path.resize(q);
 
-    // Content-Length
     size_t content_len = 0;
     size_t pos = (rl_end == std::string::npos) ? hdrs.size() : rl_end + 2;
     while (pos < hdrs.size()) {
@@ -122,9 +159,48 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     return !method.empty();
 }
 
-// Build Qwen4 chatml prompt from OpenAI messages[] array
-std::string build_chat_prompt(const basalt::core::Json& req) {
+// Extract SamplingParams from OpenAI request JSON
+basalt::metal::SamplingParams parse_sampling(const basalt::core::Json& req) {
+    basalt::metal::SamplingParams sp;
+    if (const auto* v = req.get("temperature"); v && v->is_number()) sp.temperature = float(v->num());
+    if (const auto* v = req.get("top_k"); v && v->is_number())       sp.top_k = int32_t(v->i64());
+    if (const auto* v = req.get("top_p"); v && v->is_number())       sp.top_p = float(v->num());
+    if (const auto* v = req.get("min_p"); v && v->is_number())       sp.min_p = float(v->num());
+    if (const auto* v = req.get("seed"); v && v->is_number())        sp.seed = v->u64();
+    if (const auto* v = req.get("stop")) {
+        if (v->is_string() && !v->s.empty()) sp.stop.push_back(v->s);
+        else if (v->is_array()) {
+            for (const auto& item : v->items) {
+                if (item.is_string() && !item.s.empty()) sp.stop.push_back(item.s);
+            }
+        }
+    }
+    return sp;
+}
+
+// Format OpenAI `tools[]` into Qwen4's native XML tool-calling system block
+std::string format_tools_block(const basalt::core::Json& tools) {
     std::ostringstream oss;
+    oss << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n"
+        << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const auto& t : tools.items) {
+        const auto* fn = t.get("function");
+        oss << json_stringify(fn ? *fn : t) << "\n";
+    }
+    oss << "</tools>\n\nFor each function call, return a function call within <tool_call></tool_call> XML tags:\n"
+        << "<tool_call>\n<function=function-name>\n<parameter=param-name>\nvalue\n</parameter>\n</function>\n</tool_call>";
+    return oss.str();
+}
+
+// Build Qwen4 chatml prompt from OpenAI messages[] + optional tools[]
+std::string build_chat_prompt(const basalt::core::Json& req) {
+    std::string tools_block;
+    if (const auto* tools = req.get("tools"); tools && tools->is_array() && !tools->items.empty()) {
+        tools_block = format_tools_block(*tools);
+    }
+
+    std::ostringstream oss;
+    bool injected_tools = false;
     if (const auto* msgs = req.get("messages"); msgs && msgs->is_array()) {
         for (const auto& m : msgs->items) {
             std::string role = "user";
@@ -139,6 +215,42 @@ std::string build_chat_prompt(const basalt::core::Json& req) {
                     }
                 }
             }
+            if (role == "system" && !tools_block.empty() && !injected_tools) {
+                content += tools_block;
+                injected_tools = true;
+            }
+            if (role == "tool") {
+                oss << "<|im_start|>user\n<tool_response>\n" << content << "\n</tool_response><|im_end|>\n";
+                continue;
+            }
+            if (role == "assistant") {
+                if (const auto* tcs = m.get("tool_calls"); tcs && tcs->is_array()) {
+                    for (const auto& tc : tcs->items) {
+                        const auto* fn = tc.get("function");
+                        if (!fn) continue;
+                        std::string fname;
+                        if (const auto* n = fn->get("name"); n && n->is_string()) fname = n->s;
+                        std::string args_str;
+                        if (const auto* a = fn->get("arguments"); a && a->is_string()) args_str = a->s;
+                        content += "\n<tool_call>\n<function=" + fname + ">\n";
+                        basalt::core::Json parsed_args;
+                        std::string perr;
+                        if (basalt::core::parse_json(args_str.data(), args_str.size(), parsed_args, perr) &&
+                            parsed_args.is_object()) {
+                            for (const auto& [pk, pv] : parsed_args.members) {
+                                content += "<parameter=" + pk + ">\n"
+                                        + (pv.is_string() ? pv.s : json_stringify(pv))
+                                        + "\n</parameter>\n";
+                            }
+                        }
+                        content += "</function>\n</tool_call>";
+                    }
+                }
+            }
+            if (!tools_block.empty() && !injected_tools && role != "system") {
+                oss << "<|im_start|>system\nYou are a helpful assistant." << tools_block << "<|im_end|>\n";
+                injected_tools = true;
+            }
             oss << "<|im_start|>" << role << "\n" << content << "<|im_end|>\n";
         }
     }
@@ -146,10 +258,115 @@ std::string build_chat_prompt(const basalt::core::Json& req) {
     return oss.str();
 }
 
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+// Parse Qwen4 `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` blocks
+// and `<think>...</think>` reasoning blocks out of assistant output text.
+void parse_assistant_output(const std::string& raw,
+                            std::string& reasoning_out,
+                            std::string& content_out,
+                            std::vector<ParsedToolCall>& tool_calls_out) {
+    std::string work = raw;
+    // 1. Extract <think>...</think> if present at start
+    const size_t t_open = work.find("<think>");
+    if (t_open != std::string::npos) {
+        const size_t t_close = work.find("</think>", t_open + 7);
+        if (t_close != std::string::npos) {
+            reasoning_out = work.substr(t_open + 7, t_close - (t_open + 7));
+            work = work.substr(0, t_open) + work.substr(t_close + 8);
+        } else {
+            reasoning_out = work.substr(t_open + 7);
+            work.clear();
+        }
+    }
+    // 2. Extract <tool_call>...</tool_call> blocks
+    size_t pos = 0;
+    int call_idx = 0;
+    while (true) {
+        const size_t c_open = work.find("<tool_call>", pos);
+        if (c_open == std::string::npos) {
+            content_out += work.substr(pos);
+            break;
+        }
+        content_out += work.substr(pos, c_open - pos);
+        const size_t c_close = work.find("</tool_call>", c_open + 11);
+        if (c_close == std::string::npos) {
+            content_out += work.substr(c_open);
+            break;
+        }
+        const std::string block = work.substr(c_open + 11, c_close - (c_open + 11));
+        pos = c_close + 12;
+
+        // Parse <function=NAME> ... </function>
+        const size_t fn_pos = block.find("<function=");
+        if (fn_pos == std::string::npos) continue;
+        const size_t fn_gt = block.find('>', fn_pos + 10);
+        if (fn_gt == std::string::npos) continue;
+        const std::string fn_name = block.substr(fn_pos + 10, fn_gt - (fn_pos + 10));
+
+        std::ostringstream args;
+        args << "{";
+        bool first = true;
+        size_t pcur = fn_gt + 1;
+        while (true) {
+            const size_t p_open = block.find("<parameter=", pcur);
+            if (p_open == std::string::npos) break;
+            const size_t p_gt = block.find('>', p_open + 11);
+            if (p_gt == std::string::npos) break;
+            const std::string pname = block.substr(p_open + 11, p_gt - (p_open + 11));
+            const size_t p_end = block.find("</parameter>", p_gt + 1);
+            if (p_end == std::string::npos) break;
+            std::string pval = block.substr(p_gt + 1, p_end - (p_gt + 1));
+            // Trim single leading/trailing newline from XML parameter body
+            if (!pval.empty() && pval.front() == '\n') pval.erase(pval.begin());
+            if (!pval.empty() && pval.back() == '\n')  pval.pop_back();
+
+            if (!first) args << ",";
+            first = false;
+            args << "\"" << json_escape(pname) << "\":";
+            // Preserve valid JSON literals (numbers/bools/objects/arrays) when possible; otherwise quote as string
+            basalt::core::Json tmp;
+            std::string perr;
+            if (!pval.empty() &&
+                (pval[0] == '{' || pval[0] == '[' || pval == "true" || pval == "false" || pval == "null" ||
+                 (pval[0] >= '0' && pval[0] <= '9') || pval[0] == '-') &&
+                basalt::core::parse_json(pval.data(), pval.size(), tmp, perr)) {
+                args << pval;
+            } else {
+                args << "\"" << json_escape(pval) << "\"";
+            }
+            pcur = p_end + 12;
+        }
+        args << "}";
+        tool_calls_out.push_back({"call_sinter_" + std::to_string(++call_idx), fn_name, args.str()});
+    }
+    // Trim leading whitespace from content_out if reasoning or tool calls were extracted
+    while (!content_out.empty() && (content_out.front() == '\n' || content_out.front() == '\r')) {
+        content_out.erase(content_out.begin());
+    }
+}
+
+std::string serialize_tool_calls_json(const std::vector<ParsedToolCall>& tcs) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < tcs.size(); ++i) {
+        if (i) oss << ",";
+        oss << "{\"id\":\"" << json_escape(tcs[i].id)
+            << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tcs[i].name)
+            << "\",\"arguments\":\"" << json_escape(tcs[i].arguments_json) << "\"}}";
+    }
+    oss << "]";
+    return oss.str();
+}
+
 struct ServerState {
     std::string model_path;
     std::string metallib_path;
-    std::string alias = "qwen4-sinter";
+    std::string alias = "qwen4-local";
     uint32_t max_seq = 131072;
     uint32_t idle_seconds = 300;
 
@@ -196,7 +413,7 @@ int main(int argc, char** argv) {
     if (st.model_path.empty() || st.metallib_path.empty()) {
         std::fprintf(stderr,
                      "Usage: sinter-serve --model <pack.basalt> --metallib <sinter.metallib> "
-                     "[--alias qwen4-sinter] [--host 127.0.0.1] [--port 8080] "
+                     "[--alias qwen4-local] [--host 127.0.0.1] [--port 8080] "
                      "[--ctx-size 131072] [--sleep-idle-seconds 300]\n");
         return 1;
     }
@@ -205,7 +422,6 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     std::signal(SIGPIPE, SIG_IGN);
 
-    // Idle watcher thread: auto-deallocate all ~12.8 GiB UMA buffers after idle_seconds
     std::thread reaper([&]() {
         while (!g_stop.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -255,6 +471,7 @@ int main(int argc, char** argv) {
 
         const int cfd = ::accept(sfd, nullptr, nullptr);
         if (cfd < 0) continue;
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
         std::string method, path, body;
         if (!read_http_request(cfd, method, path, body)) {
@@ -296,10 +513,12 @@ int main(int argc, char** argv) {
             const bool is_chat = (path == "/v1/chat/completions");
             bool stream_sse = false;
             if (const auto* s = req.get("stream"); s && s->type == basalt::core::Json::Type::Bool) stream_sse = s->b;
-            uint32_t max_tokens = 512;
+            const bool has_tools = (req.get("tools") && req.get("tools")->is_array() && !req.get("tools")->items.empty());
+            uint32_t max_tokens = 2048;
             if (const auto* m = req.get("max_tokens"); m && m->is_number()) max_tokens = uint32_t(std::max<int64_t>(1, m->i64()));
             if (const auto* m = req.get("max_completion_tokens"); m && m->is_number()) max_tokens = uint32_t(std::max<int64_t>(1, m->i64()));
 
+            const auto sp = parse_sampling(req);
             std::string prompt;
             if (is_chat) {
                 prompt = build_chat_prompt(req);
@@ -318,58 +537,124 @@ int main(int argc, char** argv) {
 
             std::string out_text;
             basalt::metal::Qwen4MetalStats stats;
-            if (!st.engine.generate(prompt, max_tokens, /*greedy=*/true, out_text, stats, lerr)) {
-                send_http(cfd, 500, "Internal Server Error", "application/json",
-                          "{\"error\":{\"message\":\"" + json_escape(lerr) + "\"}}");
-                ::close(cfd);
-                continue;
-            }
-            st.last_used = std::chrono::steady_clock::now();
-
-            const double pre_tps = stats.prefill_s > 0 ? stats.prompt_tokens / stats.prefill_s : 0.0;
-            const double dec_tps = (stats.decode_s > 0 && stats.gen_tokens > 1) ? (stats.gen_tokens - 1) / stats.decode_s : 0.0;
 
             if (stream_sse && is_chat) {
+                // Live token-by-token SSE streaming!
                 const std::string hdr =
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                    "X-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
                 send_all(cfd, hdr.data(), hdr.size());
-                std::ostringstream c1;
-                c1 << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                   << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\""
-                   << json_escape(out_text) << "\"},\"finish_reason\":null}]}\n\n";
-                const std::string s1 = c1.str();
-                send_all(cfd, s1.data(), s1.size());
-                std::ostringstream c2;
-                c2 << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                   << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-                const std::string s2 = c2.str();
-                send_all(cfd, s2.data(), s2.size());
-            } else if (is_chat) {
-                std::ostringstream oss;
-                oss << "{\"id\":\"sinter-1\",\"object\":\"chat.completion\",\"model\":\"" << json_escape(st.alias)
-                    << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                    << json_escape(out_text) << "\"},\"finish_reason\":\"stop\"}],"
-                    << "\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
-                    << ",\"completion_tokens\":" << stats.gen_tokens
-                    << ",\"total_tokens\":" << (stats.prompt_tokens + stats.gen_tokens) << "},"
-                    << "\"timings\":{\"prompt_n\":" << stats.prompt_tokens
-                    << ",\"prompt_per_second\":" << pre_tps
-                    << ",\"predicted_n\":" << stats.gen_tokens
-                    << ",\"predicted_per_second\":" << dec_tps << "}}";
-                send_http(cfd, 200, "OK", "application/json", oss.str());
+
+                // Initial role chunk
+                {
+                    std::ostringstream c0;
+                    c0 << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                       << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                    const std::string s0 = c0.str();
+                    send_all(cfd, s0.data(), s0.size());
+                }
+
+                bool in_think = false;
+                bool in_tool_call = false;
+                std::string tool_buf;
+
+                auto on_tok = [&](const std::string& piece, int32_t) -> bool {
+                    if (piece == "<think>")  { in_think = true; return true; }
+                    if (piece == "</think>") { in_think = false; return true; }
+                    if (has_tools && piece.find("<tool_call>") != std::string::npos) {
+                        in_tool_call = true;
+                        tool_buf += piece;
+                        return true;
+                    }
+                    if (in_tool_call) {
+                        tool_buf += piece;
+                        return true;
+                    }
+                    const char* field = in_think ? "reasoning_content" : "content";
+                    std::ostringstream ck;
+                    ck << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                       << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{\"" << field << "\":\""
+                       << json_escape(piece) << "\"},\"finish_reason\":null}]}\n\n";
+                    const std::string sk = ck.str();
+                    return send_all(cfd, sk.data(), sk.size());
+                };
+
+                st.engine.generate(prompt, max_tokens, sp, out_text, stats, lerr, on_tok);
+                st.last_used = std::chrono::steady_clock::now();
+
+                std::string finish = stats.finish_reason;
+                if (!tool_buf.empty()) {
+                    std::string r_tmp, c_tmp;
+                    std::vector<ParsedToolCall> tcs;
+                    parse_assistant_output(tool_buf, r_tmp, c_tmp, tcs);
+                    if (!tcs.empty()) {
+                        finish = "tool_calls";
+                        for (size_t i = 0; i < tcs.size(); ++i) {
+                            std::ostringstream tc_ck;
+                            tc_ck << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                                  << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << i
+                                  << ",\"id\":\"" << json_escape(tcs[i].id)
+                                  << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tcs[i].name)
+                                  << "\",\"arguments\":\"" << json_escape(tcs[i].arguments_json) << "\"}}]},\"finish_reason\":null}]}\n\n";
+                            const std::string s = tc_ck.str();
+                            send_all(cfd, s.data(), s.size());
+                        }
+                    }
+                }
+                std::ostringstream cf;
+                cf << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                   << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+                   << finish << "\"}],\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
+                   << ",\"completion_tokens\":" << stats.gen_tokens
+                   << ",\"total_tokens\":" << (stats.prompt_tokens + stats.gen_tokens) << "}}\n\ndata: [DONE]\n\n";
+                const std::string sf = cf.str();
+                send_all(cfd, sf.data(), sf.size());
             } else {
-                std::ostringstream oss;
-                oss << "{\"id\":\"sinter-1\",\"object\":\"text_completion\",\"model\":\"" << json_escape(st.alias)
-                    << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(out_text)
-                    << "\",\"finish_reason\":\"stop\"}],"
-                    << "\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
-                    << ",\"completion_tokens\":" << stats.gen_tokens
-                    << ",\"total_tokens\":" << (stats.prompt_tokens + stats.gen_tokens) << "},"
-                    << "\"timings\":{\"prompt_n\":" << stats.prompt_tokens
-                    << ",\"prompt_per_second\":" << pre_tps
-                    << ",\"predicted_n\":" << stats.gen_tokens
-                    << ",\"predicted_per_second\":" << dec_tps << "}}";
-                send_http(cfd, 200, "OK", "application/json", oss.str());
+                if (!st.engine.generate(prompt, max_tokens, sp, out_text, stats, lerr)) {
+                    send_http(cfd, 500, "Internal Server Error", "application/json",
+                              "{\"error\":{\"message\":\"" + json_escape(lerr) + "\"}}");
+                    ::close(cfd);
+                    continue;
+                }
+                st.last_used = std::chrono::steady_clock::now();
+
+                const double pre_tps = stats.prefill_s > 0 ? stats.prompt_tokens / stats.prefill_s : 0.0;
+                const double dec_tps = (stats.decode_s > 0 && stats.gen_tokens > 1) ? (stats.gen_tokens - 1) / stats.decode_s : 0.0;
+
+                if (is_chat) {
+                    std::string reasoning, content;
+                    std::vector<ParsedToolCall> tcs;
+                    parse_assistant_output(out_text, reasoning, content, tcs);
+                    const std::string finish = tcs.empty() ? stats.finish_reason : "tool_calls";
+                    std::ostringstream oss;
+                    oss << "{\"id\":\"sinter-1\",\"object\":\"chat.completion\",\"model\":\"" << json_escape(st.alias)
+                        << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                        << json_escape(content) << "\"";
+                    if (!reasoning.empty()) oss << ",\"reasoning_content\":\"" << json_escape(reasoning) << "\"";
+                    if (!tcs.empty())       oss << ",\"tool_calls\":" << serialize_tool_calls_json(tcs);
+                    oss << "},\"finish_reason\":\"" << finish << "\"}],"
+                        << "\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
+                        << ",\"completion_tokens\":" << stats.gen_tokens
+                        << ",\"total_tokens\":" << (stats.prompt_tokens + stats.gen_tokens) << "},"
+                        << "\"timings\":{\"prompt_n\":" << stats.prompt_tokens
+                        << ",\"prompt_per_second\":" << pre_tps
+                        << ",\"predicted_n\":" << stats.gen_tokens
+                        << ",\"predicted_per_second\":" << dec_tps << "}}";
+                    send_http(cfd, 200, "OK", "application/json", oss.str());
+                } else {
+                    std::ostringstream oss;
+                    oss << "{\"id\":\"sinter-1\",\"object\":\"text_completion\",\"model\":\"" << json_escape(st.alias)
+                        << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(out_text)
+                        << "\",\"finish_reason\":\"" << stats.finish_reason << "\"}],"
+                        << "\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
+                        << ",\"completion_tokens\":" << stats.gen_tokens
+                        << ",\"total_tokens\":" << (stats.prompt_tokens + stats.gen_tokens) << "},"
+                        << "\"timings\":{\"prompt_n\":" << stats.prompt_tokens
+                        << ",\"prompt_per_second\":" << pre_tps
+                        << ",\"predicted_n\":" << stats.gen_tokens
+                        << ",\"predicted_per_second\":" << dec_tps << "}}";
+                    send_http(cfd, 200, "OK", "application/json", oss.str());
+                }
             }
         } else {
             send_http(cfd, 404, "Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}");
