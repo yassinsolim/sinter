@@ -257,8 +257,9 @@ static bool test_disk_prefix_cache_unload_reload_parity(Qwen4MetalEngine& eng,
         return false;
     }
     std::vector<float> logits_restored(eng.last_logits(), eng.last_logits() + eng.config().vocab_size);
-    // 3b. Corrupt pooled_rows header & truncated cache rejection regression!
+    // 3b. Corrupt pooled_rows, truncated file, wrong model_hash invalidation, AND self-healing recovery!
     {
+        // (i) Corrupt pooled_rows (offset 36) -> must reject AND regenerate a clean cache file!
         std::system(("for f in " + cdir + "/*.sintercache; do "
                      "cp \"$f\" \"$f.bak\"; "
                      "python3 -c 'import sys,struct; p=sys.argv[1]; b=bytearray(open(p,\"rb\").read()); "
@@ -275,6 +276,36 @@ static bool test_disk_prefix_cache_unload_reload_parity(Qwen4MetalEngine& eng,
                          st_corrupt.cached_tokens);
             return false;
         }
+        // Verify self-healing: next unload/reload MUST hit the regenerated cache!
+        eng.unload();
+        if (!eng.load(model_path, metallib_path, /*max_seq=*/4096, err)) return false;
+        eng.set_prefix_cache_dir(cdir);
+        std::string out_recovered;
+        Qwen4MetalStats st_recovered;
+        if (!eng.generate(prompt_b, 16, sp, out_recovered, st_recovered, err)) return false;
+        if (st_recovered.cached_tokens < 1000u || out_recovered != out_fresh) {
+            std::fprintf(stderr, "[FAIL] disk_cache_parity: failed to regenerate/recover after corrupt cache (cached=%u)\n",
+                         st_recovered.cached_tokens);
+            return false;
+        }
+
+        // (ii) Wrong model_hash (offset 8, simulating same-size model or metallib rebuild) -> must reject & regenerate!
+        std::system(("for f in " + cdir + "/*.sintercache; do "
+                     "python3 -c 'import sys,struct; p=sys.argv[1]; b=bytearray(open(p,\"rb\").read()); "
+                     "struct.pack_into(\"<Q\", b, 8, 0xDEADBEEFCAFEBABE); open(p,\"wb\").write(b)' \"$f\"; "
+                     "done").c_str());
+        eng.unload();
+        if (!eng.load(model_path, metallib_path, /*max_seq=*/4096, err)) return false;
+        eng.set_prefix_cache_dir(cdir);
+        Qwen4MetalStats st_stale;
+        if (!eng.generate(prompt_b, 4, sp, out_corrupt, st_stale, err)) return false;
+        if (st_stale.cached_tokens != 0u) {
+            std::fprintf(stderr, "[FAIL] disk_cache_parity: stale model_hash was NOT rejected (cached=%u)\n",
+                         st_stale.cached_tokens);
+            return false;
+        }
+
+        // (iii) Truncated file -> must reject!
         std::system(("for f in " + cdir + "/*.sintercache.bak; do "
                      "dst=\"${f%.bak}\"; "
                      "python3 -c 'import sys; src,dst=sys.argv[1],sys.argv[2]; d=open(src,\"rb\").read(); "
@@ -290,10 +321,9 @@ static bool test_disk_prefix_cache_unload_reload_parity(Qwen4MetalEngine& eng,
                          st_trunc.cached_tokens);
             return false;
         }
-        std::printf("[PASS] disk_prefix_cache_corrupt_and_truncated_rejection: safely rejected both\n");
+        std::printf("[PASS] disk_prefix_cache_invalidation_and_recovery: rejected corrupt/stale/truncated and self-healed\n");
     }
     std::system(("rm -rf " + cdir).c_str());
-
     if (st_restored.cached_tokens < 1000u) {
         std::fprintf(stderr, "[FAIL] disk_cache_parity: expected >=1000 cached tokens after reload, got %u\n",
                      st_restored.cached_tokens);

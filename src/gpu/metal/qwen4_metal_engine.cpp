@@ -254,9 +254,32 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     if (!mf_.open(basalt_path, err, /*allow_parts=*/true)) return false;
     if (!mf_.load_meta(err)) return false;
     {
-        struct stat st{};
-        const uint64_t fsz = (::stat(basalt_path.c_str(), &st) == 0) ? uint64_t(st.st_size) : 0ull;
-        model_id_ = basalt_path + "|" + std::to_string(fsz) + "|f16nax_v1";
+        auto hash_file_identity = [](const std::string& p) -> std::string {
+            struct stat st{};
+            if (::stat(p.c_str(), &st) != 0) return p + "|missing";
+            uint64_t h = 14695981039346656037ull;
+            auto mix = [&](const void* data, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(data);
+                for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+            };
+            const uint64_t meta[3] = {uint64_t(st.st_size), uint64_t(st.st_mtime), uint64_t(st.st_ino)};
+            mix(meta, sizeof(meta));
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                std::vector<uint8_t> buf(65536);
+                const ssize_t r1 = ::pread(fd, buf.data(), buf.size(), 0);
+                if (r1 > 0) mix(buf.data(), size_t(r1));
+                if (st.st_size > 65536) {
+                    const ssize_t r2 = ::pread(fd, buf.data(), buf.size(), st.st_size - 65536);
+                    if (r2 > 0) mix(buf.data(), size_t(r2));
+                }
+                ::close(fd);
+            }
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
+            return std::string(hex);
+        };
+        model_id_ = hash_file_identity(basalt_path) + "|" + hash_file_identity(metallib_path) + "|f16nax_v2";
     }
 
     cfg_.max_seq = max_seq;
@@ -1769,17 +1792,11 @@ void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, u
 
     const uint64_t mid_hash = fnv1a_64(model_id_.data(), model_id_.size());
     const uint64_t tok_hash = fnv1a_64(tokens.data(), size_t(n_tokens) * sizeof(int32_t));
-    char fname[128];
-    std::snprintf(fname, sizeof(fname), "pfx_%016llx_%u.sintercache",
-                  (unsigned long long)tok_hash, n_tokens);
+    char fname[160];
+    std::snprintf(fname, sizeof(fname), "pfx_%016llx_%016llx_%u.sintercache",
+                  (unsigned long long)mid_hash, (unsigned long long)tok_hash, n_tokens);
     const std::string final_path = prefix_cache_dir_ + "/" + fname;
     const std::string tmp_path   = final_path + ".tmp";
-
-    struct stat st{};
-    if (::stat(final_path.c_str(), &st) == 0 && st.st_size > 0) return;
-
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return;
 
     struct DiskHdr {
         uint32_t magic;
@@ -1793,6 +1810,42 @@ void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, u
         uint32_t pooled_rows;
     };
     const uint32_t pooled_rows = (n_tokens / cfg_.idx_block) + 2u;
+    const size_t kv_bytes_chk = size_t(n_tokens) * cfg_.n_head_kv * 144u;
+    const size_t pooled_bytes_chk = size_t(pooled_rows) * cfg_.idx_dim * sizeof(float);
+    size_t expected_size = sizeof(DiskHdr) + size_t(n_tokens) * sizeof(int32_t) + ple_hist_.bytes();
+    for (const auto& b : gdn_state_)     expected_size += b.bytes();
+    for (const auto& b : gdn_conv_hist_) expected_size += b.bytes();
+    for (size_t i = 0; i < qsa_k_fp4_.size(); ++i) {
+        expected_size += qsa_idx_tail_[i].bytes() + qsa_idx_dead_[i].bytes() + pooled_bytes_chk + 2u * kv_bytes_chk;
+    }
+
+    // Only skip writing if an existing file is already structurally valid for this exact model & token prefix.
+    // Any corrupt, truncated, or stale entry is atomically overwritten below!
+    {
+        const int efd = ::open(final_path.c_str(), O_RDONLY);
+        if (efd >= 0) {
+            DiskHdr ehdr{};
+            struct stat est{};
+            const bool valid_existing =
+                (::fstat(efd, &est) == 0 && est.st_size >= 0 && size_t(est.st_size) == expected_size) &&
+                read_all_fd(efd, &ehdr, sizeof(ehdr)) &&
+                ehdr.magic == kDiskCacheMagic &&
+                ehdr.version == kDiskCacheVersion &&
+                ehdr.model_hash == mid_hash &&
+                ehdr.n_tokens == n_tokens &&
+                ehdr.n_gdn == gdn_state_.size() &&
+                ehdr.n_qsa == qsa_k_fp4_.size() &&
+                ehdr.n_head_kv == cfg_.n_head_kv &&
+                ehdr.idx_block == cfg_.idx_block &&
+                ehdr.pooled_rows == pooled_rows;
+            ::close(efd);
+            if (valid_existing) return;
+        }
+    }
+
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+
     DiskHdr hdr{
         kDiskCacheMagic, kDiskCacheVersion, mid_hash, n_tokens,
         uint32_t(gdn_state_.size()), uint32_t(qsa_k_fp4_.size()),
