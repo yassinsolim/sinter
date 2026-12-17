@@ -9,31 +9,33 @@
 ## Highlights (Apple Silicon Metal 4)
 
 - **Native Metal 4 + M5 Neural Accelerator (NAX) kernels**:
-  - `mpp::tensor_ops::matmul2d` hardware INT8 (`gemm_nax_i8_nt`) and FP8/BF16 tiled GEMM kernels for batched prefill (`66.3 tok/s` at 347 tokens on M5).
-  - Custom **STQ-Trellis** (`2.75 bpw`) fused dequantize + FWHT + matvec/batched-matmul kernels for Qwen4-35B-A3B's 512 routed experts (`top_k = 8`).
-  - Native **Gated DeltaNet (GDN)** causal conv1d + register-resident recurrence, **QSA** (Sparse Indexer + GQA), **Hyper-Connection** residual routing, and **Direct-SSD PLE** (`F_NOCACHE` async `pread` streaming from NVMe so the 13+ GiB PLE lookup table never consumes unified RAM).
-  - Optional **DFlash2** 5-layer speculative drafter (`SINTER_SPECULATIVE=1`, block-8 verification, 2.7–3.6 avg accepted tokens/round).
+  - `mpp::tensor_ops::matmul2d` **FP16-activation × INT8-weight NAX GEMM** (`gemm_nax_f16_i8w_nt`) for batched prefill — eliminates INT8 activation quantization error while running on M5 Neural Accelerators (`100 tok/s` at 1.9K tokens, `89.5 tok/s` past 2,051 tokens).
+  - **Expert-grouped 4-slot STQ-Trellis** (`2.75 bpw`) GEMM (`stq_group_slots_f32` + `stq_grouped_{gu,down}_gemm_f32`) for Qwen4-35B-A3B's 512 routed experts (`top_k = 8`, `kMaxPrefillChunk = 128`).
+  - **Fused decode epilogue** (`stq_down_post_combine_hc_f32`): combines STQ down post-Hadamard + MoE combine + 4-stream HC residual write into one dispatch per layer (**80 fewer dispatches & barriers/token**, **25.3 tok/s** decode).
+  - **Batched Query-Sparse Attention (>2,051 tokens)** (`qsa_block_scores_batch_f32` → `qsa_block_topk_batch_f32` → `qsa_prefill_attn_fp4kv_sel`): exact top-2051 radix selection across all `T` queries in 3 parallel GPU dispatches.
+  - **NVMe Disk-Backed Prefix Cache (`~/.cache/sinter/`)**: automatically persists recurrent GDN/PLE state + QSA NVFP4 KV cache + QSA indexer pooled blocks at the system-prompt boundary, making **brand-new OMP sessions and post-idle-unload restarts restore in ~1–2 seconds** with `0.000000` logit diff vs fresh prefill.
+  - Optional **DFlash2** 5-layer speculative drafter (`SINTER_SPECULATIVE=1`, exact FP32-activation verification matching `step()` bit-for-bit).
 - **Zero-dependency OpenAI-compatible HTTP server (`sinter-serve`)**:
-  - Auto-loads the model on the first inference request (~4.5 s) and automatically frees all ~13 GiB of Metal unified memory back to **~16 MiB idle RSS** after `--sleep-idle-seconds` (default 300 s) or via `POST /models/unload`.
-  - Live token-by-token **SSE streaming** (`stream: true`) with `<thought>…</thought>` → `reasoning_content` splitting.
-  - Full **sampling** (`temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`) and **Qwen tool-calling** (`tools`, `tool_choice`, `<tool_call>` parsing into OpenAI `tool_calls`).
-  - Drop-in discovery for **OMP** (`llama.cpp/qwen4-local` at `127.0.0.1:8080`, `131,072` context).
+  - Auto-loads on first request (~2.6 s) and frees all ~12.9 GiB Metal UMA back to **~16 MiB idle RSS** after `--sleep-idle-seconds` (default 300 s) or `POST /models/unload`.
+  - Live token-by-token **SSE streaming** (`stream: true`) with `<think>…</think>` → `reasoning_content` splitting, partial-tag-safe `<tool_call>` streaming, and client-disconnect cancellation during prefill.
+  - Full **sampling** (`temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`) and **Qwen XML tool-calling** (`tools`, `tool_choice`, `tool_calls`).
 
 ---
 
 ## Measured Benchmarks (MacBook Pro M5, 24 GB Unified Memory, macOS 26.6.2)
 
-Hardware: Apple M5 (10-core GPU, Metal 4 / NAX, 24 GB UMA)  
-Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (12.84 GiB base / 13.37 GiB with DFlash2 weights, PLE streamed directly from NVMe SSD)
+Hardware: Apple M5 (10-core GPU, Metal 4 / NAX, 24 GB UMA, `recommendedMaxWorkingSetSize = 17.76 GiB`)  
+Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (`12.88 GiB` default, PLE streamed directly from NVMe SSD via `F_NOCACHE`)
 
 | Metric | Measured Result | Notes |
 |---|---|---|
-| **Cold model load** | **2.67 – 4.57 s** | Reads pack into Metal shared unified buffers (`F_NOCACHE`) |
+| **Cold model load** | **2.59 – 4.57 s** | Reads pack into Metal shared unified buffers (`F_NOCACHE`) |
 | **Idle daemon RSS** | **~16 MiB** | After `--sleep-idle-seconds` or `POST /models/unload` |
-| **Active Metal GPU alloc** | **12.88 GiB** (default) / **13.37 GiB** (`SINTER_SPECULATIVE=1`) | DFlash2 weights (524 MiB) only loaded when opt-in; safe on 24 GB MacBook Pro |
-| **Batched Prefill (M5 NAX + Grouped STQ)** | **108.4 tok/s** | 1,953-token prompt, `kMaxPrefillChunk = 128`, 4-slot expert-grouped STQ GEMM |
-| **Warm Multi-Turn Prefix Cache** | **~1.9 s / turn** (`>7,000 tok/s` effective) | Checkpoints GDN + QSA + PLE recurrent state across turns (512-token stride + prompt end) |
-| **Autoregressive Decode** | **19.6 – 24.1 tok/s** | Default 1-token path, exact greedy & sampled output |
+| **Active Metal GPU alloc** | **12.88 GiB** (default) / **13.42 GiB** (`SINTER_SPECULATIVE=1`) | DFlash2 weights (524 MiB) only loaded when opt-in; safe on 24 GB MacBook Pro |
+| **Batched Prefill (<=2K, FP16 NAX + Grouped STQ)** | **100.0 tok/s** | 1,953-token prompt, `kMaxPrefillChunk = 128`, zero INT8 activation quant error |
+| **Long-Context Prefill (>2,051 Sparse QSA)** | **89.5 tok/s** | 4,053-token prompt, batched parallel sparse indexer + top-2051 attention |
+| **Warm Multi-Turn / Disk-Cached Prefix** | **<1 s server prefill** | Survives new OMP sessions & 5-min idle unloads (`max_logit_diff = 0.000000`) |
+| **Autoregressive Decode (Fused Epilogue)** | **25.3 tok/s** | Default 1-token path, exact greedy & sampled output |
 | **DFlash2 Speculative Decode** | **15.3 tok/s** (short) / up to **5.50 avg accept** (long ctx) | Opt-in (`SINTER_SPECULATIVE=1`), exact float-activation verification matching `step()` bit-for-bit |
 | **Direct-SSD PLE Latency** | **~0.25 ms / token** | Overlapped with embedding + Layer 0 on NVMe |
 
@@ -41,11 +43,10 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (12.84 GiB base / 13.37 GiB with
 
 | Engine | Model Quant | Active Memory | Cold Prefill | Warm Turn (Prefix Cache) | Decode Speed |
 |---|---|---|---|---|---|
-| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.88 GiB** | **108.4 tok/s** (18.0 s) | **1.92 s** (32 tok reply) | **19.6 – 24.1 tok/s** |
-| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~16.0 GiB + swap | 46.8 tok/s (45.3 s) | 2.50 s (16 tok reply) | 4.9 – 7.4 tok/s |
-> **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the exact FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and per-query sparse QSA selection beyond 2051 tokens so speculative greedy output matches standard `step()` token-for-token (verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than 1-token decode (`15.3` vs `24.1 tok/s`) on short general prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
+| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.88 GiB** | **100.0 tok/s** (19.5 s) | **<1 s prefill** (+disk cache) | **25.3 tok/s** |
+| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~16.0 GiB + swap | 46.8 tok/s (45.3 s) | 2.50 s (RAM only) | 4.9 – 7.4 tok/s |
 
----
+> **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the exact FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and batched sparse QSA selection beyond 2,051 tokens so speculative greedy output matches standard `step()` token-for-token (verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than fused 1-token decode (`15.3` vs `25.3 tok/s`) on short prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
 
 ## Requirements (macOS / Apple Silicon)
 

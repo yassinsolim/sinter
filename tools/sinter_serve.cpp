@@ -380,7 +380,8 @@ struct ServerState {
     std::string model_path;
     std::string metallib_path;
     std::string alias = "qwen4-local";
-    uint32_t max_seq = 131072;
+    std::string cache_dir;
+    uint32_t max_seq = 65536;
     uint32_t idle_seconds = 300;
 
     std::mutex mu;
@@ -391,12 +392,12 @@ struct ServerState {
         if (!engine.is_loaded()) {
             std::fprintf(stderr, "[sinter-serve] Loading %s (max_seq=%u)...\n",
                          model_path.c_str(), max_seq);
+            if (!cache_dir.empty()) engine.set_prefix_cache_dir(cache_dir);
             if (!engine.load(model_path, metallib_path, max_seq, err)) return false;
         }
         last_used = std::chrono::steady_clock::now();
         return true;
     }
-
     void unload_now() {
         if (engine.is_loaded()) {
             std::fprintf(stderr, "[sinter-serve] Unloading model to free Metal UMA memory.\n");
@@ -422,15 +423,20 @@ int main(int argc, char** argv) {
         else if (a == "--port" || a == "-p")         port = std::atoi(next().c_str());
         else if (a == "--ctx-size" || a == "-c")     st.max_seq = uint32_t(std::atoi(next().c_str()));
         else if (a == "--sleep-idle-seconds")        st.idle_seconds = uint32_t(std::atoi(next().c_str()));
+        else if (a == "--cache-dir")                 st.cache_dir = next();
+    }
+    if (st.cache_dir.empty()) {
+        if (const char* home = std::getenv("HOME")) {
+            st.cache_dir = std::string(home) + "/.cache/sinter";
+        }
     }
     if (st.model_path.empty() || st.metallib_path.empty()) {
         std::fprintf(stderr,
                      "Usage: sinter-serve --model <pack.basalt> --metallib <sinter.metallib> "
                      "[--alias qwen4-local] [--host 127.0.0.1] [--port 8080] "
-                     "[--ctx-size 131072] [--sleep-idle-seconds 300]\n");
+                     "[--ctx-size 65536] [--sleep-idle-seconds 300] [--cache-dir ~/.cache/sinter]\n");
         return 1;
     }
-
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     std::signal(SIGPIPE, SIG_IGN);
@@ -573,29 +579,58 @@ int main(int argc, char** argv) {
                 bool in_think = false;
                 bool in_tool_call = false;
                 std::string tool_buf;
+                std::string pending_buf;
+
+                auto emit_delta = [&](const char* field, const std::string& text) -> bool {
+                    if (text.empty()) return true;
+                    std::ostringstream ck;
+                    ck << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                       << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{\"" << field << "\":\""
+                       << json_escape(text) << "\"},\"finish_reason\":null}]}\n\n";
+                    const std::string sk = ck.str();
+                    return send_all(cfd, sk.data(), sk.size());
+                };
 
                 auto on_tok = [&](const std::string& piece, int32_t) -> bool {
                     if (piece == "<think>")  { in_think = true; return true; }
                     if (piece == "</think>") { in_think = false; return true; }
-                    if (has_tools && piece.find("<tool_call>") != std::string::npos) {
-                        in_tool_call = true;
-                        tool_buf += piece;
-                        return true;
-                    }
                     if (in_tool_call) {
                         tool_buf += piece;
                         return true;
                     }
-                    const char* field = in_think ? "reasoning_content" : "content";
-                    std::ostringstream ck;
-                    ck << "data: {\"id\":\"sinter-1\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                       << json_escape(st.alias) << "\",\"choices\":[{\"index\":0,\"delta\":{\"" << field << "\":\""
-                       << json_escape(piece) << "\"},\"finish_reason\":null}]}\n\n";
-                    const std::string sk = ck.str();
-                    return send_all(cfd, sk.data(), sk.size());
+                    if (has_tools && !in_think) {
+                        pending_buf += piece;
+                        const size_t tc_pos = pending_buf.find("<tool_call>");
+                        if (tc_pos != std::string::npos) {
+                            if (tc_pos > 0 && !emit_delta("content", pending_buf.substr(0, tc_pos))) return false;
+                            tool_buf = pending_buf.substr(tc_pos);
+                            pending_buf.clear();
+                            in_tool_call = true;
+                            return true;
+                        }
+                        static const std::string kTag = "<tool_call>";
+                        size_t hold = 0;
+                        for (size_t k = std::min(pending_buf.size(), kTag.size() - 1); k > 0; --k) {
+                            if (pending_buf.compare(pending_buf.size() - k, k, kTag, 0, k) == 0) {
+                                hold = k;
+                                break;
+                            }
+                        }
+                        if (pending_buf.size() > hold) {
+                            const std::string flush = pending_buf.substr(0, pending_buf.size() - hold);
+                            pending_buf.erase(0, pending_buf.size() - hold);
+                            return emit_delta("content", flush);
+                        }
+                        return true;
+                    }
+                    return emit_delta(in_think ? "reasoning_content" : "content", piece);
                 };
                 auto is_cancelled = [&]() -> bool { return g_stop.load() || client_disconnected(cfd); };
                 st.engine.generate(prompt, max_tokens, sp, out_text, stats, lerr, on_tok, is_cancelled);
+                if (!pending_buf.empty() && stats.finish_reason != "cancelled") {
+                    emit_delta("content", pending_buf);
+                    pending_buf.clear();
+                }
                 st.last_used = std::chrono::steady_clock::now();
                 std::fprintf(stderr, "[sinter-serve] SSE prompt=%u (cached=%u, %.2fs, %.1f tok/s) | gen=%u (%.2fs, %.1f tok/s) | %s\n",
                              stats.prompt_tokens, stats.cached_tokens, stats.prefill_s,

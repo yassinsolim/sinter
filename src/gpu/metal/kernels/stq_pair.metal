@@ -642,3 +642,62 @@ kernel void stq_grouped_down_gemm_f32(
         if (cnt > 3u) d_inner[ulong(s3) * ulong(p.n_embd) + nt * 16u + tid] = r3;
     }
 }
+
+// =============================================================================
+// Fused Decode Epilogue: STQ Down Post-Hadamard + MoE Combine + HC Residual Write
+// Eliminates 2 dispatches, 2 GPU memory barriers, and parts[8, 2048] DRAM traffic
+// per layer (80 dispatches & 80 barriers saved per decoded token!).
+// Dispatch: grid = (n_embd / 128, 1, 1), tg = (128, 1, 1)
+// =============================================================================
+struct FusedMoeHcParams {
+    uint n_embd;
+    uint n_ff;
+    uint layer_base;
+    uint top_k;
+    uint hc;
+};
+
+kernel void stq_down_post_combine_hc_f32(
+    device const uchar*      experts   [[buffer(0)]],
+    device const ExpertDesc* descs     [[buffer(1)]],
+    device const int32_t*    top_ids   [[buffer(2)]],
+    device const float*      top_w     [[buffer(3)]],  // [top_k]
+    device const float*      d_inner   [[buffer(4)]],  // [top_k, n_embd]
+    device const float*      sh_out    [[buffer(5)]],  // [n_embd]
+    device const float*      sh_scalar [[buffer(6)]],  // [1]
+    device const float*      inj       [[buffer(7)]],  // [hc]
+    device float*            R         [[buffer(8)]],  // [hc, n_embd]
+    constant FusedMoeHcParams& p       [[buffer(9)]],
+    uint blk                           [[threadgroup_position_in_grid]],
+    uint tid                           [[thread_index_in_threadgroup]])
+{
+    const uint idx = blk * 128u + tid;
+    if (idx >= p.n_embd) return;
+
+    threadgroup float buf[128];
+    const float inv = rsqrt(128.0f);
+    float acc = 0.0f;
+
+    for (uint k = 0u; k < p.top_k; ++k) {
+        const ExpertDesc ed = descs[p.layer_base + uint(top_ids[k])];
+        device const half* svh_d = (device const half*)(experts + ed.vec_off + 4ul * ulong(p.n_embd + p.n_ff) + 2ul * ulong(p.n_ff));
+        buf[tid] = d_inner[ulong(k) * ulong(p.n_embd) + idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = 1u; h < 128u; h <<= 1) {
+            const float a = buf[tid], b = buf[tid ^ h];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf[tid] = (tid & h) ? (b - a) : (a + b);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float part_d = buf[tid] * inv * float(svh_d[idx]);
+        acc = fma(top_w[k], part_d, acc);
+    }
+
+    const float sg = 1.0f / (1.0f + exp(-sh_scalar[0]));
+    const float bo_d = fma(sh_out[idx], sg, acc);
+    const float inv_hc = 1.0f / float(p.hc);
+    for (uint c = 0u; c < p.hc; ++c) {
+        const float g = 2.0f / (1.0f + exp(-inj[c] * inv_hc));
+        R[ulong(c) * ulong(p.n_embd) + idx] += bo_d * g;
+    }
+}

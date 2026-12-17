@@ -8,11 +8,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <unistd.h>
-
 namespace basalt::metal {
 namespace {
 
@@ -110,6 +111,8 @@ struct SplitParams           { uint32_t n_head, head_dim; };
 struct RouterParams          { uint32_t n_experts, top_k, norm_topk; };
 struct SwigluParams          { uint32_t n; };
 struct GroupSlotsParams { uint32_t total_slots, n_expert; };
+struct FusedMoeHcParams { uint32_t n_embd, n_ff, layer_base, top_k, hc; };
+struct QsaIdxBatchParams { uint32_t T, pos0, cap, max_blocks, n_q_heads, n_kv_heads; float scale; };
 struct MoeCombineParams      { uint32_t n_embd, k; };
 struct StqHadParams          { uint32_t n, mode; };
 struct StqGemvParams    { uint32_t n_in, n_out, rate_n, row_idx; };
@@ -250,10 +253,13 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
 
     if (!mf_.open(basalt_path, err, /*allow_parts=*/true)) return false;
     if (!mf_.load_meta(err)) return false;
+    {
+        struct stat st{};
+        const uint64_t fsz = (::stat(basalt_path.c_str(), &st) == 0) ? uint64_t(st.st_size) : 0ull;
+        model_id_ = basalt_path + "|" + std::to_string(fsz) + "|f16nax_v1";
+    }
 
     cfg_.max_seq = max_seq;
-
-    // 1. Parse gguf_kv geometry & PLE constants
     const auto* kv = mf_.meta().get("gguf_kv");
     if (!kv) { err = "meta missing gguf_kv"; return false; }
     auto get_u = [&](const char* k, uint32_t& dst) {
@@ -414,11 +420,14 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_stq_b_gu_gemv_ = dev_->get_pipeline("stq_batched_gu_gemv_f32");
     p_stq_b_swiglu_  = dev_->get_pipeline("stq_batched_swiglu_dprep_f32");
     p_stq_b_dn_gemv_ = dev_->get_pipeline("stq_batched_down_gemv_f32");
+    p_stq_fused_epilogue_ = dev_->get_pipeline("stq_down_post_combine_hc_f32");
     p_stq_b_dn_post_ = dev_->get_pipeline("stq_batched_down_post_f32");
     p_stq_group_slots_ = dev_->get_pipeline("stq_group_slots_f32");
     p_stq_grp_gu_gemm_ = dev_->get_pipeline("stq_grouped_gu_gemm_f32");
     p_stq_grp_dn_gemm_ = dev_->get_pipeline("stq_grouped_down_gemm_f32");
     p_quant_i8_rows_   = dev_->get_pipeline("quantize_f32_to_i8_rows");
+    p_cast_f16_vec_    = dev_->get_pipeline("cast_f32_to_f16_vec");
+    p_gemm_nax_f16_i8w_= dev_->get_pipeline("gemm_nax_f16_i8w_nt");
     p_gemm_nax_i8_     = dev_->get_pipeline("gemm_nax_i8_nt");
     p_gemm_i8_batch_   = dev_->get_pipeline("gemm_i8_batch_f32");
     p_gemm_fp8_batch_  = dev_->get_pipeline("gemm_fp8_batch_f32");
@@ -434,6 +443,9 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_qsa_idx_app_b_   = dev_->get_pipeline("qsa_indexer_append_batch_f32");
     p_kv_app_fp4_b_    = dev_->get_pipeline("kv_append_fp4_batch");
     p_qsa_prefill_fp4_ = dev_->get_pipeline("qsa_prefill_attn_fp4kv");
+    p_qsa_block_scores_b_  = dev_->get_pipeline("qsa_block_scores_batch_f32");
+    p_qsa_block_topk_b_    = dev_->get_pipeline("qsa_block_topk_batch_f32");
+    p_qsa_prefill_fp4_sel_ = dev_->get_pipeline("qsa_prefill_attn_fp4kv_sel");
     p_moe_router_b_    = dev_->get_pipeline("moe_router_topk_batch_f32");
     p_moe_combine_b_   = dev_->get_pipeline("moe_combine_batch_f32");
     p_ple_gate_b_      = dev_->get_pipeline("ple_gate_batch_f32");
@@ -618,6 +630,7 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     pbuf_lo_     = dev_->alloc(size_t(Tmax) * cfg_.hc_lr * sizeof(float));
     pbuf_up_     = dev_->alloc(size_t(Tmax) * hc_dim * sizeof(float));
     pbuf_mixed_  = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+    pbuf_act_f16_ = dev_->alloc(size_t(Tmax) * std::max<uint32_t>(cfg_.n_embd, cfg_.n_head * cfg_.head_dim) * sizeof(uint16_t));
     pbuf_bo_     = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
     pbuf_inj_    = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
     pbuf_inj2_   = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
@@ -641,6 +654,8 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     pbuf_idx_raw_= dev_->alloc(size_t(Tmax) * cfg_.idx_dim * sizeof(float));
     pbuf_q_idx_  = dev_->alloc(size_t(Tmax) * cfg_.idx_n_head * cfg_.idx_dim * sizeof(float));
     pbuf_pos_    = dev_->alloc(size_t(Tmax) * sizeof(int32_t));
+    pbuf_idx_scores_ = dev_->alloc(size_t(Tmax) * max_blocks * sizeof(float));
+    pbuf_idx_ids_    = dev_->alloc(size_t(Tmax) * (cfg_.idx_top_k + cfg_.idx_block - 1u) * sizeof(int32_t));
 
     pbuf_router_logits_ = dev_->alloc(size_t(Tmax) * cfg_.n_expert * sizeof(float));
     pbuf_top_ids_       = dev_->alloc(size_t(Tmax) * cfg_.n_expert_used * sizeof(int32_t));
@@ -1170,21 +1185,12 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
                            {&buf_b_hprep_, 0, 3}, {&buf_b_dinner_, 0, 4}},
                           {{&bsp, sizeof(bsp), 5}});
         stream_->memory_barrier();
-        stream_->dispatch(p_stq_b_dn_post_, {cfg_.n_embd / 128u, cfg_.n_expert_used, 1u}, {128, 1, 1},
+        FusedMoeHcParams fmp{cfg_.n_embd, cfg_.n_ff, l * cfg_.n_expert, cfg_.n_expert_used, cfg_.hc};
+        stream_->dispatch(p_stq_fused_epilogue_, {cfg_.n_embd / 128u, 1, 1}, {128, 1, 1},
                           {{&buf_experts_, 0, 0}, {&buf_exp_descs_, 0, 1}, {&buf_top_ids_, 0, 2},
-                           {&buf_b_dinner_, 0, 3}, {&buf_exp_parts_, 0, 4}},
-                          {{&bsp, sizeof(bsp), 5}});
-        stream_->memory_barrier();
-
-        MoeCombineParams mcp{cfg_.n_embd, cfg_.n_expert_used};
-        stream_->dispatch(p_moe_combine_, {(cfg_.n_embd + 127u) / 128u, 1, 1}, {128, 1, 1},
-                          {{&buf_exp_parts_, 0, 0}, {&buf_top_w_, 0, 1},
-                           {&buf_sh_out_, 0, 2}, {&buf_sh_scalar_, 0, 3}, {&buf_bo_, 0, 4}},
-                          {{&mcp, sizeof(mcp), 5}});
-        stream_->memory_barrier();
-        stream_->dispatch(p_hc_write_, {(hc_dim + 127u) / 128u, 1, 1}, {128, 1, 1},
-                          {{&buf_R_, 0, 0}, {&buf_bo_, 0, 1}, {&buf_inj2_, 0, 2}},
-                          {{&hp, sizeof(hp), 3}});
+                           {&buf_top_w_, 0, 3}, {&buf_b_dinner_, 0, 4}, {&buf_sh_out_, 0, 5},
+                           {&buf_sh_scalar_, 0, 6}, {&buf_inj2_, 0, 7}, {&buf_R_, 0, 8}},
+                          {{&fmp, sizeof(fmp), 9}});
         stream_->memory_barrier();
     }
 
@@ -1228,19 +1234,19 @@ void Qwen4MetalEngine::run_i8_gemm_nax(const std::string& name, const MetalBuffe
                           {{&bp, sizeof(bp), 4}});
         return;
     }
-    QuantI8Params qp{T, e.in_dim};
-    stream_->dispatch(p_quant_i8_rows_, {T, 1, 1}, {256, 1, 1},
-                      {{&x_f32, 0, 0}, {&pbuf_act_i8_, 0, 1}, {&pbuf_act_sc_, 0, 2}},
-                      {{&qp, sizeof(qp), 3}});
+    // FP16-activation x INT8-weight M5 NAX GEMM (no INT8 activation quantization error!)
+    const uint32_t n_elems = T * e.in_dim;
+    stream_->dispatch(p_cast_f16_vec_, {(n_elems + 255u) / 256u, 1, 1}, {256, 1, 1},
+                      {{&x_f32, 0, 0}, {&pbuf_act_f16_, 0, 1}},
+                      {{&n_elems, sizeof(n_elems), 2}});
     stream_->memory_barrier();
     GemmNaxParams gp{int32_t(T), int32_t(e.out_dim), int32_t(e.in_dim)};
-    stream_->dispatch(p_gemm_nax_i8_, {(e.out_dim + 63u) / 64u, (T + 63u) / 64u, 1}, {128, 1, 1},
-                      {{&pbuf_act_i8_, 0, 0},
+    stream_->dispatch(p_gemm_nax_f16_i8w_, {(e.out_dim + 63u) / 64u, (T + 63u) / 64u, 1}, {128, 1, 1},
+                      {{&pbuf_act_f16_, 0, 0},
                        {&buf_dense_i8_, e.codes_off, 1},
-                       {&pbuf_act_sc_, 0, 2},
-                       {&buf_dense_i8_, e.scales_off, 3},
-                       {&y_f32, 0, 4}},
-                      {{&gp, sizeof(gp), 5}});
+                       {&buf_dense_i8_, e.scales_off, 2},
+                       {&y_f32, 0, 3}},
+                      {{&gp, sizeof(gp), 4}});
 }
 
 void Qwen4MetalEngine::run_fp8_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T) {
@@ -1481,43 +1487,26 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
                                    {&pbuf_qgate_, 0, 3}, {&pbuf_attn_, 0, 4}},
                                   {{&qp, sizeof(qp), 5}});
             } else {
-                // Beyond 2051 tokens: per-query exact Query-Sparse Indexer top-2051 selection matching step()!
-                const size_t q_row_bytes = size_t(cfg_.n_head) * cfg_.head_dim * sizeof(float);
-                const size_t iq_row_bytes = size_t(cfg_.idx_n_head) * cfg_.idx_dim * sizeof(float);
-                for (uint32_t t = 0; t < T; ++t) {
-                    const uint32_t n_kv = pos0 + t + 1u;
-                    const uint32_t width = (n_kv < cap) ? n_kv : cap;
-                    const uint64_t q_off = uint64_t(t) * q_row_bytes;
-                    if (n_kv <= cap) {
-                        QsaDecodeParams dqp{cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, n_kv,
-                                            1.0f / std::sqrt(float(cfg_.head_dim))};
-                        stream_->dispatch(p_qsa_attn_fp4_, {cfg_.n_head, 1, 1}, {256, 1, 1},
-                                          {{&pbuf_qcur_, q_off, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
-                                           {&pbuf_qgate_, q_off, 3}, {&pbuf_attn_, q_off, 4}},
-                                          {{&dqp, sizeof(dqp), 5}});
-                    } else {
-                        const uint32_t n_bid = n_kv / cfg_.idx_block;
-                        QsaIdxScoreParams isp{n_kv, n_bid, width};
-                        stream_->dispatch(p_qsa_block_scores_, {(n_bid + 1u + 3u) / 4u, 1, 1}, {128, 1, 1},
-                                          {{&qsa_idx_pooled_[qsa_idx], 0, 0},
-                                           {&qsa_idx_dead_[qsa_idx], 0, 1},
-                                           {&pbuf_q_idx_, uint64_t(t) * iq_row_bytes, 2},
-                                           {&buf_idx_scores_, 0, 3}},
-                                          {{&isp, sizeof(isp), 4}});
-                        stream_->memory_barrier();
-                        stream_->dispatch(p_qsa_block_topk_, {1, 1, 1}, {256, 1, 1},
-                                          {{&buf_idx_scores_, 0, 0}, {&buf_idx_ids_, 0, 1}},
-                                          {{&isp, sizeof(isp), 2}});
-                        stream_->memory_barrier();
-                        QsaDecodeParams dqp{cfg_.n_head, cfg_.n_head_kv, cfg_.head_dim, width,
-                                            1.0f / std::sqrt(float(cfg_.head_dim))};
-                        stream_->dispatch(p_qsa_attn_fp4_sel_, {cfg_.n_head, 1, 1}, {256, 1, 1},
-                                          {{&pbuf_qcur_, q_off, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
-                                           {&buf_idx_ids_, 0, 3}, {&pbuf_qgate_, q_off, 4}, {&pbuf_attn_, q_off, 5}},
-                                          {{&dqp, sizeof(dqp), 6}});
-                    }
-                    stream_->memory_barrier();
-                }
+                // Beyond 2051 tokens: batched parallel Query-Sparse Indexer top-2051 selection (3 dispatches for all T queries!)
+                const uint32_t max_blocks_stride = (cfg_.max_seq / cfg_.idx_block) + 2u;
+                const uint32_t max_n_bid = (pos0 + T) / cfg_.idx_block;
+                QsaIdxBatchParams ibp{T, pos0, cap, max_blocks_stride, cfg_.n_head, cfg_.n_head_kv,
+                                      1.0f / std::sqrt(float(cfg_.head_dim))};
+                stream_->dispatch(p_qsa_block_scores_b_, {(max_n_bid + 1u + 3u) / 4u, T, 1}, {128, 1, 1},
+                                  {{&qsa_idx_pooled_[qsa_idx], 0, 0},
+                                   {&qsa_idx_dead_[qsa_idx], 0, 1},
+                                   {&pbuf_q_idx_, 0, 2},
+                                   {&pbuf_idx_scores_, 0, 3}},
+                                  {{&ibp, sizeof(ibp), 4}});
+                stream_->memory_barrier();
+                stream_->dispatch(p_qsa_block_topk_b_, {T, 1, 1}, {256, 1, 1},
+                                  {{&pbuf_idx_scores_, 0, 0}, {&pbuf_idx_ids_, 0, 1}},
+                                  {{&ibp, sizeof(ibp), 2}});
+                stream_->memory_barrier();
+                stream_->dispatch(p_qsa_prefill_fp4_sel_, {cfg_.n_head, T, 1}, {256, 1, 1},
+                                  {{&pbuf_qcur_, 0, 0}, {&qsa_k_fp4_[qsa_idx], 0, 1}, {&qsa_v_fp4_[qsa_idx], 0, 2},
+                                   {&pbuf_idx_ids_, 0, 3}, {&pbuf_qgate_, 0, 4}, {&pbuf_attn_, 0, 5}},
+                                  {{&ibp, sizeof(ibp), 6}});
             }
             stream_->memory_barrier();
             run_i8_gemm_nax(pfx + "attn_output.weight", pbuf_attn_, pbuf_bo_, T, exact_f32_i8);
@@ -1736,6 +1725,220 @@ void Qwen4MetalEngine::save_prefix_checkpoint(uint32_t n_tokens) {
     for (const auto& b : qsa_idx_dead_) { std::memcpy(cp.qsa_dead.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
     std::memcpy(cp.ple_hist.data(), ple_hist_.host_ptr(), ple_hist_.bytes());
     prefix_checkpoints_.push_back(std::move(cp));
+}
+
+namespace {
+constexpr uint32_t kDiskCacheMagic   = 0x534E5450u; // "SNTP"
+constexpr uint32_t kDiskCacheVersion = 1u;
+
+uint64_t fnv1a_64(const void* data, size_t n, uint64_t h = 14695981039346656037ull) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool write_all_fd(int fd, const void* buf, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    while (n > 0) {
+        const ssize_t w = ::write(fd, p, n);
+        if (w <= 0) return false;
+        p += size_t(w);
+        n -= size_t(w);
+    }
+    return true;
+}
+
+bool read_all_fd(int fd, void* buf, size_t n) {
+    auto* p = static_cast<uint8_t*>(buf);
+    while (n > 0) {
+        const ssize_t r = ::read(fd, p, n);
+        if (r <= 0) return false;
+        p += size_t(r);
+        n -= size_t(r);
+    }
+    return true;
+}
+}  // namespace
+
+void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, uint32_t n_tokens) {
+    if (prefix_cache_dir_.empty() || n_tokens < 256u || n_tokens > tokens.size()) return;
+    ::mkdir(prefix_cache_dir_.c_str(), 0755);
+
+    const uint64_t mid_hash = fnv1a_64(model_id_.data(), model_id_.size());
+    const uint64_t tok_hash = fnv1a_64(tokens.data(), size_t(n_tokens) * sizeof(int32_t));
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "pfx_%016llx_%u.sintercache",
+                  (unsigned long long)tok_hash, n_tokens);
+    const std::string final_path = prefix_cache_dir_ + "/" + fname;
+    const std::string tmp_path   = final_path + ".tmp";
+
+    struct stat st{};
+    if (::stat(final_path.c_str(), &st) == 0 && st.st_size > 0) return;
+
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+
+    struct DiskHdr {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t model_hash;
+        uint32_t n_tokens;
+        uint32_t n_gdn;
+        uint32_t n_qsa;
+        uint32_t n_head_kv;
+        uint32_t idx_block;
+        uint32_t pooled_rows;
+    };
+    const uint32_t pooled_rows = (n_tokens / cfg_.idx_block) + 2u;
+    DiskHdr hdr{
+        kDiskCacheMagic, kDiskCacheVersion, mid_hash, n_tokens,
+        uint32_t(gdn_state_.size()), uint32_t(qsa_k_fp4_.size()),
+        cfg_.n_head_kv, cfg_.idx_block, pooled_rows
+    };
+    bool ok = write_all_fd(fd, &hdr, sizeof(hdr));
+    if (ok) ok = write_all_fd(fd, tokens.data(), size_t(n_tokens) * sizeof(int32_t));
+    for (size_t i = 0; ok && i < gdn_state_.size(); ++i) {
+        ok = write_all_fd(fd, gdn_state_[i].host_ptr(), gdn_state_[i].bytes());
+    }
+    for (size_t i = 0; ok && i < gdn_conv_hist_.size(); ++i) {
+        ok = write_all_fd(fd, gdn_conv_hist_[i].host_ptr(), gdn_conv_hist_[i].bytes());
+    }
+    if (ok) ok = write_all_fd(fd, ple_hist_.host_ptr(), ple_hist_.bytes());
+    const size_t kv_bytes = size_t(n_tokens) * cfg_.n_head_kv * 144u;
+    const size_t pooled_bytes = size_t(pooled_rows) * cfg_.idx_dim * sizeof(float);
+    for (size_t i = 0; ok && i < qsa_k_fp4_.size(); ++i) {
+        ok = write_all_fd(fd, qsa_idx_tail_[i].host_ptr(), qsa_idx_tail_[i].bytes());
+        if (ok) ok = write_all_fd(fd, qsa_idx_dead_[i].host_ptr(), qsa_idx_dead_[i].bytes());
+        if (ok) ok = write_all_fd(fd, qsa_idx_pooled_[i].host_ptr(), pooled_bytes);
+        if (ok) ok = write_all_fd(fd, qsa_k_fp4_[i].host_ptr(), kv_bytes);
+        if (ok) ok = write_all_fd(fd, qsa_v_fp4_[i].host_ptr(), kv_bytes);
+    }
+    ::close(fd);
+    if (ok) {
+        ::rename(tmp_path.c_str(), final_path.c_str());
+        std::fprintf(stderr, "[Sinter] Saved disk prefix cache (%u tok) -> %s\n", n_tokens, final_path.c_str());
+    } else {
+        ::unlink(tmp_path.c_str());
+    }
+}
+
+uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_t>& tokens) {
+    if (prefix_cache_dir_.empty() || tokens.size() < 257u) return 0;
+    DIR* dir = ::opendir(prefix_cache_dir_.c_str());
+    if (!dir) return 0;
+
+    const uint64_t mid_hash = fnv1a_64(model_id_.data(), model_id_.size());
+    struct DiskHdr {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t model_hash;
+        uint32_t n_tokens;
+        uint32_t n_gdn;
+        uint32_t n_qsa;
+        uint32_t n_head_kv;
+        uint32_t idx_block;
+        uint32_t pooled_rows;
+    };
+
+    auto validate_disk_hdr = [&](int fd, const DiskHdr& hdr, size_t& out_kv_bytes, size_t& out_pooled_bytes) -> bool {
+        if (hdr.magic != kDiskCacheMagic || hdr.version != kDiskCacheVersion ||
+            hdr.model_hash != mid_hash ||
+            hdr.n_gdn != gdn_state_.size() ||
+            hdr.n_qsa != qsa_k_fp4_.size() ||
+            hdr.n_head_kv != cfg_.n_head_kv ||
+            hdr.idx_block == 0 || hdr.idx_block != cfg_.idx_block ||
+            hdr.n_tokens == 0 || hdr.n_tokens >= cfg_.max_seq ||
+            hdr.n_tokens >= tokens.size()) {
+            return false;
+        }
+        const uint32_t expected_pooled = (hdr.n_tokens / cfg_.idx_block) + 2u;
+        if (hdr.pooled_rows != expected_pooled) return false;
+
+        const size_t kv_bytes     = size_t(hdr.n_tokens) * cfg_.n_head_kv * 144u;
+        const size_t pooled_bytes = size_t(hdr.pooled_rows) * cfg_.idx_dim * sizeof(float);
+        for (size_t i = 0; i < qsa_k_fp4_.size(); ++i) {
+            if (pooled_bytes > qsa_idx_pooled_[i].bytes() ||
+                kv_bytes > qsa_k_fp4_[i].bytes() ||
+                kv_bytes > qsa_v_fp4_[i].bytes()) {
+                return false;
+            }
+        }
+        size_t expected_size = sizeof(DiskHdr) + size_t(hdr.n_tokens) * sizeof(int32_t) + ple_hist_.bytes();
+        for (const auto& b : gdn_state_)     expected_size += b.bytes();
+        for (const auto& b : gdn_conv_hist_) expected_size += b.bytes();
+        for (size_t i = 0; i < qsa_k_fp4_.size(); ++i) {
+            expected_size += qsa_idx_tail_[i].bytes() + qsa_idx_dead_[i].bytes() + pooled_bytes + 2u * kv_bytes;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0 || size_t(st.st_size) != expected_size) {
+            return false;
+        }
+        out_kv_bytes = kv_bytes;
+        out_pooled_bytes = pooled_bytes;
+        return true;
+    };
+
+    std::string best_path;
+    uint32_t best_n = 0;
+    while (dirent* de = ::readdir(dir)) {
+        const std::string name(de->d_name);
+        if (name.size() < 16 || name.compare(name.size() - 12, 12, ".sintercache") != 0) continue;
+        const std::string full = prefix_cache_dir_ + "/" + name;
+        const int fd = ::open(full.c_str(), O_RDONLY);
+        if (fd < 0) continue;
+        DiskHdr hdr{};
+        size_t kv_b = 0, pooled_b = 0;
+        if (read_all_fd(fd, &hdr, sizeof(hdr)) &&
+            hdr.n_tokens > best_n &&
+            validate_disk_hdr(fd, hdr, kv_b, pooled_b)) {
+            std::vector<int32_t> file_toks(hdr.n_tokens);
+            if (read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
+                std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0) {
+                best_n = hdr.n_tokens;
+                best_path = full;
+            }
+        }
+        ::close(fd);
+    }
+    ::closedir(dir);
+    if (best_n == 0 || best_path.empty()) return 0;
+
+    const int fd = ::open(best_path.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    DiskHdr hdr{};
+    size_t kv_bytes = 0, pooled_bytes = 0;
+    bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) && validate_disk_hdr(fd, hdr, kv_bytes, pooled_bytes);
+    std::vector<int32_t> file_toks(ok ? hdr.n_tokens : 0u);
+    if (ok) ok = read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
+                 std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0;
+    if (ok) reset_state();
+    for (size_t i = 0; ok && i < gdn_state_.size(); ++i) {
+        ok = read_all_fd(fd, gdn_state_[i].host_ptr(), gdn_state_[i].bytes());
+    }
+    for (size_t i = 0; ok && i < gdn_conv_hist_.size(); ++i) {
+        ok = read_all_fd(fd, gdn_conv_hist_[i].host_ptr(), gdn_conv_hist_[i].bytes());
+    }
+    if (ok) ok = read_all_fd(fd, ple_hist_.host_ptr(), ple_hist_.bytes());
+    for (size_t i = 0; ok && i < qsa_k_fp4_.size(); ++i) {
+        ok = read_all_fd(fd, qsa_idx_tail_[i].host_ptr(), qsa_idx_tail_[i].bytes());
+        if (ok) ok = read_all_fd(fd, qsa_idx_dead_[i].host_ptr(), qsa_idx_dead_[i].bytes());
+        if (ok) ok = read_all_fd(fd, qsa_idx_pooled_[i].host_ptr(), pooled_bytes);
+        if (ok) ok = read_all_fd(fd, qsa_k_fp4_[i].host_ptr(), kv_bytes);
+        if (ok) ok = read_all_fd(fd, qsa_v_fp4_[i].host_ptr(), kv_bytes);
+    }
+    ::close(fd);
+    if (!ok) {
+        reset_state();
+        return 0;
+    }
+    clear_prefix_cache();
+    cached_tokens_ = std::move(file_toks);
+    save_prefix_checkpoint(hdr.n_tokens);
+    std::fprintf(stderr, "[Sinter] Restored disk prefix cache (%u tok) from %s\n", hdr.n_tokens, best_path.c_str());
+    return hdr.n_tokens;
 }
 
 void Qwen4MetalEngine::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
@@ -2056,7 +2259,22 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
         reset_state();
         clear_prefix_cache();
     }
+    if (!spec_on && reused == 0 && !prefix_cache_dir_.empty()) {
+        reused = try_restore_prefix_from_disk(tokens);
+    }
     stats.cached_tokens = reused;
+
+    // Detect end of first <|im_end|> (system prompt boundary) so we can save a reusable
+    // disk checkpoint right at the system prompt end, making ALL new OMP sessions instant!
+    uint32_t sys_end_tok = 0;
+    if (!spec_on && !prefix_cache_dir_.empty() && n_prompt > 1024u) {
+        for (uint32_t i = 256u; i + 1u < n_prompt; ++i) {
+            if (tokens[i] == cfg_.eos_token_id) {
+                sys_end_tok = i + 1u;
+                break;
+            }
+        }
+    }
 
     uint32_t off = reused;
     uint32_t last_cp_pos = reused;
@@ -2070,14 +2288,16 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
             if (is_cancelled && is_cancelled()) {
                 stats.finish_reason = "cancelled";
                 stats.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-                // Keep whatever prefix we already processed cached so a retry is even faster!
                 if (!spec_on && off > last_cp_pos) {
                     cached_tokens_.assign(tokens.begin(), tokens.begin() + off);
                     save_prefix_checkpoint(off);
                 }
                 return true;
             }
-            const uint32_t chunk = std::min<uint32_t>(kMaxPrefillChunk, n_prompt - off);
+            uint32_t chunk = std::min<uint32_t>(kMaxPrefillChunk, n_prompt - off);
+            if (sys_end_tok > off && off + chunk > sys_end_tok) {
+                chunk = sys_end_tok - off;
+            }
             const int32_t p0 = (off >= 2) ? tokens[off - 2] : -1;
             const int32_t p1 = (off >= 1) ? tokens[off - 1] : -1;
             const bool is_last = (off + chunk == n_prompt);
@@ -2088,15 +2308,21 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
                 if (spec_on) df2_commit_taps(chunk, off);
             }
             off += chunk;
-            // Save periodic checkpoints every 512 tokens during long system-prompt prefill
-            if (!spec_on && !is_last && (off - last_cp_pos >= 512u)) {
+            if (!spec_on && off == sys_end_tok) {
                 cached_tokens_.assign(tokens.begin(), tokens.begin() + off);
                 save_prefix_checkpoint(off);
+                save_prefix_to_disk(tokens, off);
+                last_cp_pos = off;
+            } else if (!spec_on && !is_last && (off - last_cp_pos >= 512u)) {
+                cached_tokens_.assign(tokens.begin(), tokens.begin() + off);
+                save_prefix_checkpoint(off);
+                if (!prefix_cache_dir_.empty() && (off % 4096u == 0u)) {
+                    save_prefix_to_disk(tokens, off);
+                }
                 last_cp_pos = off;
             }
         }
     }
-    // Save a checkpoint at the end of the prompt so the next turn reuses 100% of this prompt!
     if (!spec_on && n_prompt > last_cp_pos) {
         cached_tokens_.assign(tokens.begin(), tokens.begin() + n_prompt);
         save_prefix_checkpoint(n_prompt);

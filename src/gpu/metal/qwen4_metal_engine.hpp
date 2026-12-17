@@ -119,6 +119,9 @@ public:
     const float* last_logits() const noexcept { return static_cast<const float*>(buf_logits_.host_ptr()); }
     const float* df2_verify_logits() const noexcept { return static_cast<const float*>(df2_logits_.host_ptr()); }
 
+    /// Enable NVMe disk-backed prefix cache directory (persists recurrent + QSA KV/indexer state across idle unloads & new sessions).
+    void set_prefix_cache_dir(const std::string& dir) { prefix_cache_dir_ = dir; }
+
     /// Enable/disable DFlash2 speculative decoding (loaded automatically when pack contains `dflash2`).
     bool has_dflash2() const noexcept { return df2_loaded_; }
     void set_speculative(bool on) noexcept { use_speculative_ = on; }
@@ -199,11 +202,14 @@ private:
     MetalPipeline p_stq_had_, p_stq_gemv_;
     MetalPipeline p_stq_b_gu_prep_, p_stq_b_gu_gemv_, p_stq_b_swiglu_, p_stq_b_dn_gemv_, p_stq_b_dn_post_;
     MetalPipeline p_stq_group_slots_, p_stq_grp_gu_gemm_, p_stq_grp_dn_gemm_;
+    MetalPipeline p_stq_fused_epilogue_;
     MetalPipeline p_ple_gate_, p_ple_norm_conv_;
     // Batched NAX prefill pipelines
     MetalPipeline p_quant_i8_rows_, p_gemm_nax_i8_, p_gemm_i8_batch_, p_gemm_fp8_batch_, p_gemm_bf16_batch_;
+    MetalPipeline p_cast_f16_vec_, p_gemm_nax_f16_i8w_;
     MetalPipeline p_hc_norm_b_, p_hc_silu_b_, p_hc_mix_b_, p_hc_write_b_;
     MetalPipeline p_gdn_conv_b_, p_gdn_ab_b_, p_gdn_rec_b_;
+    MetalPipeline p_qsa_block_scores_b_, p_qsa_block_topk_b_, p_qsa_prefill_fp4_sel_;
     MetalPipeline p_qsa_split_b_, p_qsa_idx_app_b_, p_kv_app_fp4_b_, p_qsa_prefill_fp4_;
     MetalPipeline p_moe_router_b_, p_moe_combine_b_, p_ple_gate_b_, p_ple_norm_conv_b_;
     // DFlash2 drafter pipelines
@@ -253,12 +259,14 @@ private:
     MetalBuffer buf_ple_emb_, buf_ple_key_, buf_ple_val_, buf_ple_gate_;
     MetalBuffer buf_logits_;
     // Batched NAX prefill scratch (sized for kMaxPrefillChunk = 64 tokens; ~85 MiB total)
+    MetalBuffer pbuf_act_f16_;
     MetalBuffer pbuf_R_, pbuf_xn_, pbuf_lo_, pbuf_up_, pbuf_mixed_, pbuf_bo_, pbuf_inj_, pbuf_inj2_;
     MetalBuffer pbuf_act_i8_, pbuf_act_sc_;
     MetalBuffer pbuf_qkv_, pbuf_h_, pbuf_alpha_, pbuf_beta_, pbuf_decay_, pbuf_z_, pbuf_y_;
     MetalBuffer pbuf_qfull_, pbuf_qcur_, pbuf_qgate_, pbuf_kcur_, pbuf_vcur_, pbuf_attn_;
     MetalBuffer pbuf_idx_raw_, pbuf_q_idx_, pbuf_pos_;
     MetalBuffer pbuf_router_logits_, pbuf_top_ids_, pbuf_top_w_;
+    MetalBuffer pbuf_idx_scores_, pbuf_idx_ids_;
     MetalBuffer pbuf_sh_gate_, pbuf_sh_up_, pbuf_sh_h_, pbuf_sh_out_, pbuf_sh_scalar_;
     MetalBuffer pbuf_b_xprep_, pbuf_b_yinner_, pbuf_b_hprep_, pbuf_b_dinner_, pbuf_exp_parts_;
     MetalBuffer pbuf_grp_expert_, pbuf_grp_count_, pbuf_grp_slots_, pbuf_n_groups_;
@@ -299,6 +307,10 @@ private:
     std::vector<int32_t> cached_tokens_;
     std::vector<PrefixCheckpoint> prefix_checkpoints_;
     void save_prefix_checkpoint(uint32_t n_tokens);
+    std::string model_id_;
+    std::string prefix_cache_dir_;
+    void save_prefix_to_disk(const std::vector<int32_t>& tokens, uint32_t n_tokens);
+    uint32_t try_restore_prefix_from_disk(const std::vector<int32_t>& tokens);
     void restore_prefix_checkpoint(const PrefixCheckpoint& cp);
     void clear_prefix_cache();
 

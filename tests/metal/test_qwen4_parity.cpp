@@ -210,6 +210,109 @@ static bool test_long_context_sparse_qsa_parity(Qwen4MetalEngine& eng) {
     return true;
 }
 
+static bool test_disk_prefix_cache_unload_reload_parity(Qwen4MetalEngine& eng,
+                                                        const std::string& model_path,
+                                                        const std::string& metallib_path) {
+    // Build a >1024-token chatml prompt with a system prompt ending in <|im_end|>
+    std::string sys = "<|im_start|>system\n";
+    for (int i = 0; i < 120; ++i) sys += "You are a concise, accurate coding assistant running locally on Apple Silicon. ";
+    sys += "<|im_end|>\n";
+    const std::string prompt_a = sys + "<|im_start|>user\nReply with one word: READY<|im_end|>\n<|im_start|>assistant\n";
+    const std::string prompt_b = sys + "<|im_start|>user\nWhat is 2+2? Reply with the number only.<|im_end|>\n<|im_start|>assistant\n";
+
+    const std::string cdir = "/tmp/sinter-test-diskcache";
+    std::system(("rm -rf " + cdir).c_str());
+
+    SamplingParams sp;
+    sp.temperature = 0.0f;
+    std::string err, out_fresh, out_restored;
+    Qwen4MetalStats st_a, st_fresh, st_restored;
+
+    // 1. Fresh baseline for prompt_b with NO disk cache
+    eng.set_prefix_cache_dir("");
+    eng.reset_state();
+    if (!eng.generate(prompt_b, 16, sp, out_fresh, st_fresh, err)) {
+        std::fprintf(stderr, "[FAIL] disk_cache_parity: fresh generate failed: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> logits_fresh(eng.last_logits(), eng.last_logits() + eng.config().vocab_size);
+
+    // 2. Run prompt_a with disk cache enabled -> saves system prompt checkpoint to disk
+    eng.set_prefix_cache_dir(cdir);
+    std::string out_a;
+    if (!eng.generate(prompt_a, 8, sp, out_a, st_a, err)) {
+        std::fprintf(stderr, "[FAIL] disk_cache_parity: prompt_a failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // 3. Full unload() + reload() (simulates 5-minute idle unload!), then run prompt_b!
+    eng.unload();
+    if (!eng.load(model_path, metallib_path, /*max_seq=*/4096, err)) {
+        std::fprintf(stderr, "[FAIL] disk_cache_parity: reload failed: %s\n", err.c_str());
+        return false;
+    }
+    eng.set_prefix_cache_dir(cdir);
+    if (!eng.generate(prompt_b, 16, sp, out_restored, st_restored, err)) {
+        std::fprintf(stderr, "[FAIL] disk_cache_parity: restored generate failed: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> logits_restored(eng.last_logits(), eng.last_logits() + eng.config().vocab_size);
+    // 3b. Corrupt pooled_rows header & truncated cache rejection regression!
+    {
+        std::system(("for f in " + cdir + "/*.sintercache; do "
+                     "cp \"$f\" \"$f.bak\"; "
+                     "python3 -c 'import sys,struct; p=sys.argv[1]; b=bytearray(open(p,\"rb\").read()); "
+                     "struct.pack_into(\"<I\", b, 36, 0x7FFFFFFF); open(p,\"wb\").write(b)' \"$f\"; "
+                     "done").c_str());
+        eng.unload();
+        if (!eng.load(model_path, metallib_path, /*max_seq=*/4096, err)) return false;
+        eng.set_prefix_cache_dir(cdir);
+        std::string out_corrupt;
+        Qwen4MetalStats st_corrupt;
+        if (!eng.generate(prompt_b, 4, sp, out_corrupt, st_corrupt, err)) return false;
+        if (st_corrupt.cached_tokens != 0u) {
+            std::fprintf(stderr, "[FAIL] disk_cache_parity: corrupt pooled_rows was NOT rejected (cached=%u)\n",
+                         st_corrupt.cached_tokens);
+            return false;
+        }
+        std::system(("for f in " + cdir + "/*.sintercache.bak; do "
+                     "dst=\"${f%.bak}\"; "
+                     "python3 -c 'import sys; src,dst=sys.argv[1],sys.argv[2]; d=open(src,\"rb\").read(); "
+                     "open(dst,\"wb\").write(d[:-16])' \"$f\" \"$dst\"; rm -f \"$f\"; "
+                     "done").c_str());
+        eng.unload();
+        if (!eng.load(model_path, metallib_path, /*max_seq=*/4096, err)) return false;
+        eng.set_prefix_cache_dir(cdir);
+        Qwen4MetalStats st_trunc;
+        if (!eng.generate(prompt_b, 4, sp, out_corrupt, st_trunc, err)) return false;
+        if (st_trunc.cached_tokens != 0u) {
+            std::fprintf(stderr, "[FAIL] disk_cache_parity: truncated cache was NOT rejected (cached=%u)\n",
+                         st_trunc.cached_tokens);
+            return false;
+        }
+        std::printf("[PASS] disk_prefix_cache_corrupt_and_truncated_rejection: safely rejected both\n");
+    }
+    std::system(("rm -rf " + cdir).c_str());
+
+    if (st_restored.cached_tokens < 1000u) {
+        std::fprintf(stderr, "[FAIL] disk_cache_parity: expected >=1000 cached tokens after reload, got %u\n",
+                     st_restored.cached_tokens);
+        return false;
+    }
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < logits_fresh.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(logits_fresh[i] - logits_restored[i]));
+    }
+    if (out_fresh != out_restored || max_diff > 5e-2f) {
+        std::fprintf(stderr, "[FAIL] disk_cache_parity: mismatch after unload/reload! max_diff=%.6f\n  fresh: %s\n  restored: %s\n",
+                     max_diff, out_fresh.c_str(), out_restored.c_str());
+        return false;
+    }
+    std::printf("[PASS] disk_prefix_cache_unload_reload_parity: restored %u/%u tokens across full unload/reload, exact greedy match, max_logit_diff=%.6f\n",
+                st_restored.cached_tokens, st_restored.prompt_tokens, max_diff);
+    return true;
+}
+
 int main(int argc, char** argv) {
     const char* env_model = std::getenv("SINTER_TEST_MODEL");
     const std::string model_path = (argc >= 2 && argv[1][0])
@@ -241,6 +344,7 @@ int main(int argc, char** argv) {
     if (!test_step_vs_exact_prefill_logits(eng, short_seq, "step_vs_exact_prefill_short")) return 1;
     if (!test_greedy_baseline_vs_dflash2(eng, "The capital of France is", 32, "greedy_baseline_vs_dflash2_short")) return 1;
     if (!test_long_context_sparse_qsa_parity(eng)) return 1;
+    if (!test_disk_prefix_cache_unload_reload_parity(eng, model_path, metallib_path)) return 1;
 
     std::printf("[ALL PASS] Qwen4 Metal 4 parity suite passed.\n");
     return 0;

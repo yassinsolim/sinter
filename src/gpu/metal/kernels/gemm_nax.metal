@@ -225,3 +225,101 @@ kernel void gemm_nax_nvfp4_nt(
     auto sC = C.slice(n0, m0);
     cT.store(sC);
 }
+
+// -----------------------------------------------------------------------------
+// 4. FP32 -> FP16 row cast for FP16-activation NAX GEMM (no INT8 quant error!)
+//    Dispatch: grid = ((M * K + 255) / 256, 1, 1), tg = (256, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void cast_f32_to_f16_vec(
+    device const float* src [[buffer(0)]],
+    device half*        dst [[buffer(1)]],
+    constant uint&      n   [[buffer(2)]],
+    uint gid                [[thread_position_in_grid]])
+{
+    if (gid < n) dst[gid] = half(src[gid]);
+}
+
+// -----------------------------------------------------------------------------
+// 5. NAX FP16-activation x INT8-weight -> FP32 GEMM (Qwen4 dense_i8 prefill!)
+//    C[M, N] = (A_f16[M, K] * float(B_i8[N, K])^T) * b_scales[N]
+//    Eliminates INT8 activation quantization error while using M5 NAX tensor_ops!
+//    Stages 64x64 INT8 weight tile into threadgroup FP16 (8 KiB) per K-block.
+//    Dispatch: grid = ((N + 63) / 64, (M + 63) / 64, 1), tg = (128, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void gemm_nax_f16_i8w_nt(
+    device half*         A_ptr    [[buffer(0)]],  // [M, K] FP16
+    device const char4*  B_ptr    [[buffer(1)]],  // [N, K/4] INT8
+    device const float*  b_scales [[buffer(2)]],  // [N] FP32
+    device float*        C_ptr    [[buffer(3)]],  // [M, N] FP32
+    constant GemmParams& p        [[buffer(4)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint  tid                     [[thread_index_in_threadgroup]])
+{
+    const int m0 = int(tgid.y) * 64;
+    const int n0 = int(tgid.x) * 64;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    threadgroup half B_tile[64 * 64];
+
+    auto A = tensor<device half,      dextents<int32_t, 2>, tensor_inline>(A_ptr,  dextents<int32_t, 2>(p.K, p.M));
+    auto B = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(B_tile, dextents<int32_t, 2>(64, 64));
+    auto C = tensor<device float,     dextents<int32_t, 2>, tensor_inline>(C_ptr,  dextents<int32_t, 2>(p.N, p.M));
+
+    constexpr auto desc = matmul2d_descriptor(
+        64,
+        64,
+        64,
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto sA_init = A.slice(0, m0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA_init), decltype(B), float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    const uint K4 = uint(p.K) >> 2;
+    const uint n_blocks = uint(p.K) / 64u;
+    // 128 threads load 64 rows x 64 INT8 = 1024 char4 (8 char4 = 32 halfs per thread)
+    const uint row_local = tid >> 1;          // 0..63
+    const uint half_blk  = (tid & 1u) * 8u;   // 0 or 8 (char4 units -> 32 elements)
+    const int  g_row     = n0 + int(row_local);
+
+    for (uint b = 0; b < n_blocks; ++b) {
+        threadgroup half* dst = B_tile + row_local * 64u + half_blk * 4u;
+        if (g_row < p.N) {
+            device const char4* src = B_ptr + ulong(g_row) * ulong(K4) + ulong(b * 16u + half_blk);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 8u; ++i) {
+                const char4 q = src[i];
+                dst[i * 4u + 0u] = half(q.x);
+                dst[i * 4u + 1u] = half(q.y);
+                dst[i * 4u + 2u] = half(q.z);
+                dst[i * 4u + 3u] = half(q.w);
+            }
+        } else {
+            for (uint i = 0; i < 32u; ++i) dst[i] = half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto sA = A.slice(int(b * 64u), m0);
+        op.run(sA, B, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            const int gn = n0 + idx[0];
+            cT[i] *= (gn < p.N) ? b_scales[gn] : 0.0f;
+        }
+    }
+    auto sC = C.slice(n0, m0);
+    cT.store(sC);
+}
