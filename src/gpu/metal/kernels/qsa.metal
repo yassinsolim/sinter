@@ -107,23 +107,27 @@ inline uint kv4_e2m1_encode(float v) {
     return m | ((as_type<uint>(v) >> 31) << 3);
 }
 
-// Encode positive float into UE4M3 (bias 7, 4 exp bits, 3 man bits, clamped to [2^-9, 448]).
+// Encode positive float into UE4M3 (E4M3FN, bias 7, 4 exp bits, 3 man bits, ties-to-even,
+// saturated at 448.0 = 0x7E; matches __nv_cvt_float_to_fp8(..., __NV_SATFINITE, __NV_E4M3)).
 inline uchar kv4_ue4m3_encode(float v) {
-    v = clamp(v, 0.001953125f, 448.0f);
-    const uint bits = as_type<uint>(v);
-    int exp = int((bits >> 23) & 0xFFu) - 127 + 7;
-    uint man = (bits >> 20) & 0x7u;
-    const uint rem = (bits >> 19) & 1u;
-    if (exp <= 0) {
+    if (!(v > 0.0f)) return uchar(0u);
+    if (v >= 448.0f) return uchar(0x7Eu);
+    // Subnormal regime: values < 2^-6 (0.015625f), step = 2^-9 (1/512).
+    // rint() uses round-to-nearest-ties-to-even; sub == 8 cleanly crosses into normal 0x08 (2^-6).
+    if (v < 0.015625f) {
         const uint sub = uint(rint(v * 512.0f));
-        return uchar(clamp(sub, 1u, 7u));
+        return uchar(sub);  // 0..8 (0x08 is exp=1, man=0 = 2^-6)
     }
-    if (rem) {
+    const uint bits = as_type<uint>(v);
+    uint exp = ((bits >> 23) & 0xFFu) - 127u + 7u;  // 1..15
+    uint man = (bits >> 20) & 0x7u;
+    const uint rem = bits & 0xFFFFFu;               // lower 20 mantissa bits; half-ulp = 0x80000
+    if (rem > 0x80000u || (rem == 0x80000u && (man & 1u))) {
         man += 1u;
-        if (man == 8u) { man = 0u; exp += 1; }
+        if (man == 8u) { man = 0u; exp += 1u; }
     }
-    if (exp >= 15) return uchar(0x7Eu);  // 448.0 (0x7F is NaN -> 0)
-    return uchar((uint(exp) << 3) | man);
+    if (exp > 15u || (exp == 15u && man >= 7u)) return uchar(0x7Eu);
+    return uchar((exp << 3) | man);
 }
 
 inline float kv4_hadamard256(float y, threadgroup float* xs, uint d) {

@@ -909,6 +909,60 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         check_err("qsa_decode_attn_fp4kv", O, ref.data(), size_t(nq) * D, 0.08f);
         std::printf("[BENCH ] qsa_decode_fp4kv [seq=64]   %.3f ms/layer (3.55x smaller KV)\n", ms);
     }
+
+    // 8. Byte-exact UE4M3 scale encoding parity via kv_append_fp4 (midpoints, subnormal-normal, exp 15)
+    {
+        // Since kv_append_fp4 encodes scale = kv4_ue4m3_encode(max(amax, 6*2^-9) / 6),
+        // setting group g's value to 6.0f * target_s tests kv4_ue4m3_encode(target_s) byte-for-byte!
+        struct Case { float s; uint8_t expected; const char* label; };
+        const Case cases[16] = {
+            { 0.001953125f,     0x01, "min_subnorm" },
+            { 0.0029296875f,    0x02, "subnorm_mid_1.5->2" },
+            { 0.0048828125f,    0x02, "subnorm_mid_2.5->2" },
+            { 0.0068359375f,    0x04, "subnorm_mid_3.5->4" },
+            { 0.0146484375f,    0x08, "subnorm_mid_7.5->8" },
+            { 0.01513671875f,   0x08, "subnorm_to_norm" },
+            { 1.0f,             0x38, "one" },
+            { 1.0625f,          0x38, "mid_1.0625->0x38" },
+            { 1.1875f,          0x3A, "mid_1.1875->0x3A" },
+            { 1.9375f,          0x40, "carry_to_2.0" },
+            { 256.0f,           0x78, "exp15_256" },
+            { 288.0f,           0x79, "exp15_288" },
+            { 320.0f,           0x7A, "exp15_320" },
+            { 384.0f,           0x7C, "exp15_384" },
+            { 448.0f,           0x7E, "exp15_448" },
+            { 600.0f,           0x7E, "sat_600->0x7E" },
+        };
+        auto k_in = dev.alloc(256 * sizeof(float));
+        auto v_in = dev.alloc(256 * sizeof(float));
+        auto k_out = dev.alloc(144);
+        auto v_out = dev.alloc(144);
+        auto* V = static_cast<float*>(v_in.host_ptr());
+        std::memset(k_in.host_ptr(), 0, 256 * sizeof(float));
+        std::memset(V, 0, 256 * sizeof(float));
+        for (uint32_t g = 0; g < 16; ++g) V[g * 16] = cases[g].s * 6.0f;
+
+        auto pso_app = dev.get_pipeline("kv_append_fp4");
+        uint32_t pos = 0, n_kvh = 1;
+        stream.begin();
+        stream.dispatch(pso_app, {1, 1, 1}, {256, 1, 1},
+                        {{&k_in, 0, 0}, {&v_in, 0, 1}, {&k_out, 0, 2}, {&v_out, 0, 3}},
+                        {{&pos, sizeof(pos), 4}, {&n_kvh, sizeof(n_kvh), 5}});
+        stream.commit_and_wait();
+
+        const auto* v_bytes = static_cast<const uint8_t*>(v_out.host_ptr());
+        int bad = 0;
+        for (uint32_t g = 0; g < 16; ++g) {
+            const uint8_t got = v_bytes[128 + g];
+            if (got != cases[g].expected) {
+                std::printf("[FAIL  ] kv4_ue4m3_encode(%s, s=%.11g): got=0x%02X expected=0x%02X\n",
+                            cases[g].label, cases[g].s, got, cases[g].expected);
+                ++bad;
+            }
+        }
+        if (bad) std::exit(1);
+        std::printf("[PASS  ] kv4_ue4m3_encode       16/16 byte-exact (ties-to-even, subnorm->norm, exp15)\n");
+    }
 }
 
 void run_all_qwen4(MetalDevice& dev, MetalStream& stream) { test_qwen4_ops(dev, stream); }
