@@ -63,29 +63,7 @@ inline void dequant_iq4_nl_row(const uint8_t* raw, float* out, uint32_t hd) noex
     }
 }
 
-// Exact PLE n-gram hash matching basalt/src/models/qwen4exp/kernels/ngram.cpp:74-108
-inline void compute_ple_rows(int32_t token, int32_t prev0, int32_t prev1,
-                             const Qwen4MetalConfig& cfg, uint32_t out_rows[16]) noexcept {
-    // prev0 = oldest (t-2), prev1 = newest (t-1); EOS cut propagates forward from newest to oldest
-    int64_t ctx[3];
-    ctx[0] = token;
-    bool cut = false;
-    const int32_t preds[2] = {prev1, prev0};  // s=1 -> prev1 (newest), s=2 -> prev0 (oldest)
-    for (int s = 1; s < 3; ++s) {
-        int32_t t = cut ? -1 : preds[s - 1];
-        if (t == cfg.ple_eos_token_id) {
-            cut = true;
-            t = -1;
-        }
-        ctx[s] = t;
-    }
-    const uint64_t mixed2 = (uint64_t(ctx[0]) * cfg.ple_mult[0]) ^ (uint64_t(ctx[1]) * cfg.ple_mult[1]);
-    const uint64_t mixed3 = mixed2 ^ (uint64_t(ctx[2]) * cfg.ple_mult[2]);
-    for (int h = 0; h < 8; ++h) {
-        out_rows[h]     = uint32_t(cfg.ple_offset[h]     + (mixed2 % cfg.ple_vocab[h]));
-        out_rows[h + 8] = uint32_t(cfg.ple_offset[h + 8] + (mixed3 % cfg.ple_vocab[h + 8]));
-    }
-}
+// (compute_ple_rows is defined in namespace basalt::metal below to share with unit tests)
 
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off, std::string& err) {
     auto* p = static_cast<uint8_t*>(dst);
@@ -126,6 +104,26 @@ struct StqHadParams     { uint32_t n, mode; };
 struct StqGemvParams    { uint32_t n_in, n_out, rate_n, row_idx; };
 
 }  // namespace
+
+void compute_ple_rows(int32_t token, int32_t prev0, int32_t prev1,
+                      const Qwen4MetalConfig& cfg, uint32_t out_rows[16]) noexcept {
+    // prev0 = oldest (t-2), prev1 = newest (t-1); matches src/models/qwen4exp/kernels/ngram.cpp:83-109.
+    int64_t ctx[3];
+    ctx[0] = token;
+    bool cut = false;
+    const int32_t preds[2] = {prev1, prev0};  // s=1 -> prev1 (newest), s=2 -> prev0 (oldest)
+    for (int s = 1; s < 3; ++s) {
+        const int32_t t = cut ? -1 : preds[s - 1];
+        cut = cut || t < 0 || t == cfg.ple_eos_token_id;
+        ctx[s] = cut ? cfg.ple_eos_token_id : t;
+    }
+    const uint64_t mixed2 = (uint64_t(ctx[0]) * cfg.ple_mult[0]) ^ (uint64_t(ctx[1]) * cfg.ple_mult[1]);
+    const uint64_t mixed3 = mixed2 ^ (uint64_t(ctx[2]) * cfg.ple_mult[2]);
+    for (int h = 0; h < 8; ++h) {
+        out_rows[h]     = uint32_t(cfg.ple_offset[h]     + (mixed2 % cfg.ple_vocab[h]));
+        out_rows[h + 8] = uint32_t(cfg.ple_offset[h + 8] + (mixed3 % cfg.ple_vocab[h + 8]));
+    }
+}
 
 Qwen4MetalEngine::~Qwen4MetalEngine() {
     unload();

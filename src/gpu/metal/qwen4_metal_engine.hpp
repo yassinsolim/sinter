@@ -48,6 +48,11 @@ struct Qwen4MetalConfig {
     uint32_t max_seq = 4096;  // configurable up to 131072
 };
 
+/// Exact PLE n-gram row-index hash matching src/models/qwen4exp/kernels/ngram.cpp:74-109:
+/// missing (< 0) or EOS predecessors cut history forward and substitute `cfg.ple_eos_token_id`.
+void compute_ple_rows(int32_t token, int32_t prev0, int32_t prev1,
+                      const Qwen4MetalConfig& cfg, uint32_t out_rows[16]) noexcept;
+
 struct Qwen4MetalStats {
     double load_s = 0.0;
     double prefill_s = 0.0;

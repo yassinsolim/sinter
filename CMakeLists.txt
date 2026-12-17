@@ -100,6 +100,12 @@ if(BASALT_BACKEND STREQUAL "METAL")
 
     add_executable(ple_reader_concurrency_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/ngram/ple_reader_concurrency_test.cpp)
     target_link_libraries(ple_reader_concurrency_test PRIVATE ple_reader platform warnings Threads::Threads)
+    add_executable(test_ple_hash
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_ple_hash.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+    target_include_directories(test_ple_hash PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
+    target_link_libraries(test_ple_hash PRIVATE sinter_metal model_file tokenizer ple_reader platform warnings Threads::Threads)
+    add_test(NAME ple_hash_parity COMMAND test_ple_hash)
     add_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
   endif()
   return()
