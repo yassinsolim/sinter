@@ -104,15 +104,20 @@ public:
     /// Run one token through all 40 layers + lm_head, returning argmax next token ID (or -1 if !compute_logits).
     int32_t step(int32_t token, int32_t prev0, int32_t prev1, uint32_t pos, bool compute_logits = true);
 
-    /// Batched M5 NAX prefill for a contiguous chunk of T tokens (1 <= T <= kMaxPrefillChunk) at [pos0..pos0+T-1].
+    /// Batched prefill for a contiguous chunk of T tokens (1 <= T <= kMaxPrefillChunk) at [pos0..pos0+T-1].
+    /// When `exact_f32_i8` is true, uses FP32-activation INT8 GEMM (bit-compatible with step() GEMV)
+    /// instead of INT8-quantized NAX GEMM, so speculative verification matches the target decode path exactly.
     void prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
                        int32_t prev0_init, int32_t prev1_init, bool compute_last_logits,
-                       bool compute_all_logits = false);
+                       bool compute_all_logits = false, bool exact_f32_i8 = false);
+
+    /// Direct access to last computed logits (for parity/regression tests).
+    const float* last_logits() const noexcept { return static_cast<const float*>(buf_logits_.host_ptr()); }
+    const float* df2_verify_logits() const noexcept { return static_cast<const float*>(df2_logits_.host_ptr()); }
 
     /// Enable/disable DFlash2 speculative decoding (loaded automatically when pack contains `dflash2`).
     bool has_dflash2() const noexcept { return df2_loaded_; }
     void set_speculative(bool on) noexcept { use_speculative_ = on; }
-    /// Generate up to max_tokens from a UTF-8 prompt string (supports NAX batched prefill, sampling, and live streaming).
     bool generate(const std::string& prompt,
                   uint32_t max_tokens,
                   const SamplingParams& sp,
@@ -130,6 +135,7 @@ public:
                   std::string& err);
     const Qwen4MetalConfig& config() const noexcept { return cfg_; }
     const basalt::program::Tokenizer& tokenizer() const noexcept { return tok_; }
+    basalt::program::Tokenizer& tokenizer() noexcept { return tok_; }
 
 private:
     struct DenseEntry {
@@ -165,7 +171,7 @@ private:
     void run_bf16_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
     void run_fp8_gemv(const std::string& name, const MetalBuffer& x, MetalBuffer& y);
     void run_hc_read_batch(const std::string& prefix, uint32_t T, bool compute_inject, MetalBuffer& inj_out);
-    void run_i8_gemm_nax(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T);
+    void run_i8_gemm_nax(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T, bool exact_f32 = false);
     void run_bf16_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T);
     void run_fp8_gemm_batch(const std::string& name, const MetalBuffer& x_f32, MetalBuffer& y_f32, uint32_t T);
     void run_stq_expert(uint32_t layer, uint32_t expert_id, uint32_t slot);
@@ -190,7 +196,7 @@ private:
     MetalPipeline p_stq_b_gu_prep_, p_stq_b_gu_gemv_, p_stq_b_swiglu_, p_stq_b_dn_gemv_, p_stq_b_dn_post_;
     MetalPipeline p_ple_gate_, p_ple_norm_conv_;
     // Batched NAX prefill pipelines
-    MetalPipeline p_quant_i8_rows_, p_gemm_nax_i8_, p_gemm_fp8_batch_, p_gemm_bf16_batch_;
+    MetalPipeline p_quant_i8_rows_, p_gemm_nax_i8_, p_gemm_i8_batch_, p_gemm_fp8_batch_, p_gemm_bf16_batch_;
     MetalPipeline p_hc_norm_b_, p_hc_silu_b_, p_hc_mix_b_, p_hc_write_b_;
     MetalPipeline p_gdn_conv_b_, p_gdn_ab_b_, p_gdn_rec_b_;
     MetalPipeline p_qsa_split_b_, p_qsa_idx_app_b_, p_kv_app_fp4_b_, p_qsa_prefill_fp4_;
@@ -271,6 +277,8 @@ private:
     MetalBuffer df2_logits_;                        // [8, vocab_size] f32
     std::vector<uint8_t> snap_gdn_state_;
     std::vector<uint8_t> snap_gdn_conv_;
+    std::vector<uint8_t> snap_qsa_tail_;
+    std::vector<uint8_t> snap_qsa_dead_;
     std::vector<uint8_t> snap_ple_hist_;
 
     void df2_commit_taps(uint32_t T, uint32_t pos0);

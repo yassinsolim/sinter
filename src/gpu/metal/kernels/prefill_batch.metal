@@ -53,6 +53,59 @@ kernel void quantize_f32_to_i8_rows(
 }
 
 // -----------------------------------------------------------------------------
+// 1b. Batched Float-Activation INT8 GEMM (exact parity with gemv_i8_row_f32!):
+//     C[m, n] = row_scales[n] * sum_k (float(int8(W[n, k])) * A[m, k])
+//     4x weight reuse per simdgroup across tokens [m0..m0+3] with FP32 activations
+//     (no INT8 activation quantization error; bit-compatible with step() GEMV!).
+//     Dispatch: grid = ((N + 3) / 4, (M + 3) / 4, 1), tg = (128, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void gemm_i8_batch_f32(
+    device const char4*   W          [[buffer(0)]],  // [N, K/4]
+    device const float*   row_scales [[buffer(1)]],  // [N] FP32
+    device const float4*  A          [[buffer(2)]],  // [M, K/4]
+    device float*         C          [[buffer(3)]],  // [M, N]
+    constant BatchGemmParams& p      [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint  sgid                       [[simdgroup_index_in_threadgroup]],
+    uint  lane                       [[thread_index_in_simdgroup]])
+{
+    const uint n  = tgid.x * 4u + sgid;
+    const uint m0 = tgid.y * 4u;
+    if (n >= p.N || m0 >= p.M) return;
+
+    const uint K4 = p.K >> 2;
+    device const char4* w_row = W + ulong(n) * ulong(K4);
+
+    const uint m1 = min(m0 + 1u, p.M - 1u);
+    const uint m2 = min(m0 + 2u, p.M - 1u);
+    const uint m3 = min(m0 + 3u, p.M - 1u);
+    device const float4* a0 = A + ulong(m0) * ulong(K4);
+    device const float4* a1 = A + ulong(m1) * ulong(K4);
+    device const float4* a2 = A + ulong(m2) * ulong(K4);
+    device const float4* a3 = A + ulong(m3) * ulong(K4);
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f), acc2 = float4(0.0f), acc3 = float4(0.0f);
+    for (uint c = lane; c < K4; c += 32u) {
+        const float4 wf = float4(w_row[c]);
+        acc0 = fma(wf, a0[c], acc0);
+        acc1 = fma(wf, a1[c], acc1);
+        acc2 = fma(wf, a2[c], acc2);
+        acc3 = fma(wf, a3[c], acc3);
+    }
+    const float sc = row_scales[n];
+    const float s0 = simd_sum(acc0.x + acc0.y + acc0.z + acc0.w) * sc;
+    const float s1 = simd_sum(acc1.x + acc1.y + acc1.z + acc1.w) * sc;
+    const float s2 = simd_sum(acc2.x + acc2.y + acc2.z + acc2.w) * sc;
+    const float s3 = simd_sum(acc3.x + acc3.y + acc3.z + acc3.w) * sc;
+    if (lane == 0u) {
+        C[ulong(m0) * ulong(p.N) + n] = s0;
+        if (m0 + 1u < p.M) C[ulong(m0 + 1u) * ulong(p.N) + n] = s1;
+        if (m0 + 2u < p.M) C[ulong(m0 + 2u) * ulong(p.N) + n] = s2;
+        if (m0 + 3u < p.M) C[ulong(m0 + 3u) * ulong(p.N) + n] = s3;
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 2. Batched FP8 E4M3 GEMM (hc_fp8 down/up): C[M, N] = A[M, K] * dequant(W_fp8[N, K])^T
 //    Each simdgroup computes 1 output row n across 4 tokens [m0..m0+3] simultaneously,
 //    reusing every dequantized FP8 weight 4x in registers!

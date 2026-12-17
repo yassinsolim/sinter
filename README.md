@@ -28,12 +28,12 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (12.84 GiB base / 13.37 GiB with
 
 | Metric | Measured Result | Notes |
 |---|---|---|
-| **Cold model load** | **4.25 – 4.54 s** | Reads pack into Metal shared unified buffers (`F_NOCACHE`) |
+| **Cold model load** | **2.89 – 4.57 s** | Reads pack into Metal shared unified buffers (`F_NOCACHE`) |
 | **Idle daemon RSS** | **~16 MiB** | After `--sleep-idle-seconds` or `POST /models/unload` |
 | **Active Metal GPU alloc** | **12.84 GiB** (base) / **13.37 GiB** (+DFlash2) | Fits comfortably in 24 GB MacBook Pro without swap thrashing |
 | **Batched Prefill (M5 NAX)** | **66.3 tok/s** | 347-token prompt, `kMaxPrefillChunk = 64` |
-| **Autoregressive Decode** | **21.4 – 24.0 tok/s** | Default 1-token path, exact greedy & sampled output |
-| **DFlash2 Speculative Decode** | **16.5 – 17.9 tok/s** | Opt-in (`SINTER_SPECULATIVE=1`), 2.7–3.6 avg accept/round (3.7–4.6 tok/round) |
+| **Autoregressive Decode** | **21.4 – 24.1 tok/s** | Default 1-token path, exact greedy & sampled output |
+| **DFlash2 Speculative Decode** | **15.3 tok/s** (short) / up to **5.50 avg accept** (long ctx) | Opt-in (`SINTER_SPECULATIVE=1`), exact float-activation verification matching `step()` bit-for-bit |
 | **Direct-SSD PLE Latency** | **~0.25 ms / token** | Overlapped with embedding + Layer 0 on NVMe |
 
 ### Comparison vs `llama.cpp` on the same 24 GB M5 Mac
@@ -43,7 +43,7 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (12.84 GiB base / 13.37 GiB with
 | **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.8 – 13.4 GiB** | **~16 MiB** (auto-unload) | **21 – 24 tok/s** | PLE stays on SSD; zero swap pressure; full 131K ctx |
 | `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~18–20 GiB + swap | ~10 MiB (router mode) | ~9.8 tok/s (cold/swap) | Fits tightly on 24 GB UMA with Q4 KV cache |
 
-> **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** On Qwen4-35B-A3B, each speculative block-8 verification runs all 8 tokens through the 512-expert MoE + 30 GDN layers, and partial accepts (`keep < 8`) currently replay the accepted prefix to restore exact GDN/PLE recurrent state. On Apple M5's 10-core GPU, that makes standard decode (`21–24 tok/s`) faster than DFlash2 (`17–18 tok/s`) for general prompts, so DFlash2 is disabled by default and can be enabled via `SINTER_SPECULATIVE=1` for benchmarking or high-acceptance code/repetitive generation.
+> **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the exact FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and per-query sparse QSA selection beyond 2051 tokens so speculative greedy output matches standard `step()` token-for-token (verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than 1-token decode (`15.3` vs `24.1 tok/s`) on short general prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
 
 ---
 
@@ -65,14 +65,10 @@ cd sinter
 cmake --preset metal-tests
 cmake --build --preset metal-tests
 ```
-
-This builds:
 - `build-metal/sinter.metallib` — compiled Metal 4 shader library
 - `build-metal/sinter-run` — standalone CLI inference & benchmark runner
 - `build-metal/sinter-serve` — OpenAI-compatible HTTP server with auto-load / idle-unload
-- Unit & parity tests (`metal_kernels`, `tokenizer_test`, `direct_file_async`, `ple_hash_parity`, `ple_reader_concurrency_test`)
-
-Run the test suite:
+- Unit & parity tests (`metal_kernels`, `tokenizer_test`, `direct_file_async`, `ple_hash_parity`, `ple_reader_concurrency_test`, `qwen4_parity`)
 
 ```sh
 ctest --test-dir build-metal --output-on-failure
