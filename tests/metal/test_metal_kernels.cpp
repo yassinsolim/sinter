@@ -834,6 +834,81 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         const double gbps = (double(w_buf.bytes() + xp_buf.bytes() + y_buf.bytes()) * iters / 1e9) / (ms / 1e3);
         std::printf("[BENCH ] gemv_stq_pair1 [512x2048] %.3f ms/iter  %.1f GB/s\n", ms / iters, gbps);
     }
+
+    // 7. NVFP4 4-bit KV cache (Hadamard-256 K + E2M1/UE4M3) round-trip & decode attention accuracy vs FP32 oracle
+    {
+        struct QsaDecodeParams { uint32_t n_q_heads, n_kv_heads, head_dim, seq_len; float scale; };
+        const uint32_t nq = 16, nkv = 2, D = 256, seq = 64;
+        const float scale = 1.0f / std::sqrt(float(D));
+        auto q_buf = dev.alloc(size_t(nq) * D * sizeof(float));
+        auto g_buf = dev.alloc(size_t(nq) * D * sizeof(float));
+        auto o_buf = dev.alloc(size_t(nq) * D * sizeof(float));
+        auto k_tok = dev.alloc(size_t(nkv) * D * sizeof(float));
+        auto v_tok = dev.alloc(size_t(nkv) * D * sizeof(float));
+        auto k_fp4 = dev.alloc(size_t(seq) * nkv * 144);
+        auto v_fp4 = dev.alloc(size_t(seq) * nkv * 144);
+
+        auto* Q = static_cast<float*>(q_buf.host_ptr());
+        auto* G = static_cast<float*>(g_buf.host_ptr());
+        auto* O = static_cast<float*>(o_buf.host_ptr());
+        auto* KT = static_cast<float*>(k_tok.host_ptr());
+        auto* VT = static_cast<float*>(v_tok.host_ptr());
+
+        std::mt19937 rng(54);
+        std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+        for (size_t i = 0; i < size_t(nq) * D; ++i) { Q[i] = uf(rng); G[i] = uf(rng); }
+
+        std::vector<float> K_all(size_t(seq) * nkv * D), V_all(size_t(seq) * nkv * D);
+        auto pso_app = dev.get_pipeline("kv_append_fp4");
+        for (uint32_t t = 0; t < seq; ++t) {
+            for (uint32_t i = 0; i < nkv * D; ++i) {
+                KT[i] = uf(rng);
+                VT[i] = uf(rng);
+                K_all[size_t(t) * nkv * D + i] = KT[i];
+                V_all[size_t(t) * nkv * D + i] = VT[i];
+            }
+            stream.begin();
+            stream.dispatch(pso_app, {nkv, 1, 1}, {256, 1, 1},
+                            {{&k_tok, 0, 0}, {&v_tok, 0, 1}, {&k_fp4, 0, 2}, {&v_fp4, 0, 3}},
+                            {{&t, sizeof(t), 4}, {&nkv, sizeof(nkv), 5}});
+            stream.commit_and_wait();
+        }
+
+        // Exact FP32 attention oracle
+        std::vector<float> ref(nq * D, 0.0f);
+        for (uint32_t h = 0; h < nq; ++h) {
+            const uint32_t kvh = h / (nq / nkv);
+            std::vector<double> scores(seq);
+            double smax = -1e30;
+            for (uint32_t t = 0; t < seq; ++t) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d)
+                    dot += double(Q[h * D + d]) * double(K_all[(t * nkv + kvh) * D + d]);
+                scores[t] = dot * scale;
+                smax = std::max(smax, scores[t]);
+            }
+            double lsum = 0.0;
+            for (uint32_t t = 0; t < seq; ++t) { scores[t] = std::exp(scores[t] - smax); lsum += scores[t]; }
+            for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (uint32_t t = 0; t < seq; ++t)
+                    acc += scores[t] * double(V_all[(t * nkv + kvh) * D + d]);
+                const double sig = 1.0 / (1.0 + std::exp(-double(G[h * D + d])));
+                ref[h * D + d] = float((acc / lsum) * sig);
+            }
+        }
+
+        auto pso_att = dev.get_pipeline("qsa_decode_attn_fp4kv");
+        QsaDecodeParams qp{nq, nkv, D, seq, scale};
+        stream.begin();
+        stream.dispatch(pso_att, {nq, 1, 1}, {256, 1, 1},
+                        {{&q_buf, 0, 0}, {&k_fp4, 0, 1}, {&v_fp4, 0, 2}, {&g_buf, 0, 3}, {&o_buf, 0, 4}},
+                        {{&qp, sizeof(qp), 5}});
+        const double ms = stream.commit_and_wait();
+        // 4-bit quantized KV has small bounded quantization noise vs FP32 oracle (~0.02-0.06 max abs)
+        check_err("qsa_decode_attn_fp4kv", O, ref.data(), size_t(nq) * D, 0.08f);
+        std::printf("[BENCH ] qsa_decode_fp4kv [seq=64]   %.3f ms/layer (3.55x smaller KV)\n", ms);
+    }
 }
 
 void run_all_qwen4(MetalDevice& dev, MetalStream& stream) { test_qwen4_ops(dev, stream); }
