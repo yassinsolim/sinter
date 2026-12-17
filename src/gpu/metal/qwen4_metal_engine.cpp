@@ -262,7 +262,12 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
                 const auto* b = static_cast<const uint8_t*>(data);
                 for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
             };
-            const uint64_t meta[3] = {uint64_t(st.st_size), uint64_t(st.st_mtime), uint64_t(st.st_ino)};
+            const uint64_t meta[6] = {
+                uint64_t(st.st_size),
+                uint64_t(st.st_mtimespec.tv_sec), uint64_t(st.st_mtimespec.tv_nsec),
+                uint64_t(st.st_ctimespec.tv_sec), uint64_t(st.st_ctimespec.tv_nsec),
+                uint64_t(st.st_ino)
+            };
             mix(meta, sizeof(meta));
             const int fd = ::open(p.c_str(), O_RDONLY);
             if (fd >= 0) {
@@ -279,7 +284,10 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
             std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
             return std::string(hex);
         };
-        model_id_ = hash_file_identity(basalt_path) + "|" + hash_file_identity(metallib_path) + "|f16nax_v2";
+        const std::string ple_id = ple_override_path_.empty()
+            ? "pack_ple"
+            : (hash_file_identity(ple_override_path_) + ":" + ple_override_dtype_);
+        model_id_ = hash_file_identity(basalt_path) + "|" + hash_file_identity(metallib_path) + "|" + ple_id + "|f16nax_v2";
     }
 
     cfg_.max_seq = max_seq;
@@ -517,16 +525,46 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     }
     ::close(fd);
 
-    // 8. Open direct-SSD PLE reader on per_layer_token_embd.weight (IQ4_NL, 72 bytes/row, 0 RAM!)
-    if (const auto* ple_t = ts->get("per_layer_token_embd.weight")) {
+    // 8. Open direct-SSD PLE reader (pack IQ4_NL by default, or external lossless BF16/Q8_0 override, 0 RAM!)
+    if (!ple_override_path_.empty()) {
+        if (ple_override_dtype_ == "bf16" || ple_override_dtype_ == "BF16") {
+            ple_format_ = 2u;
+            ple_row_bytes_ = cfg_.ple_dim * 2u;           // 256 bytes for hd=128
+        } else if (ple_override_dtype_ == "q8_0" || ple_override_dtype_ == "Q8_0") {
+            ple_format_ = 1u;
+            ple_row_bytes_ = (cfg_.ple_dim / 32u) * 34u;  // 136 bytes for hd=128
+        } else {
+            ple_format_ = 0u;
+            ple_row_bytes_ = (cfg_.ple_dim / 32u) * 18u;  // 72 bytes for hd=128
+        }
+        struct stat pst{};
+        if (::stat(ple_override_path_.c_str(), &pst) != 0 || pst.st_size <= 0) {
+            err = "ple override file not found: " + ple_override_path_;
+            return false;
+        }
+        const uint64_t n_rows = uint64_t(pst.st_size) / ple_row_bytes_;
+        if (const auto* ple_t = ts->get("per_layer_token_embd.weight")) {
+            const uint64_t pack_rows = ple_t->get("bytes")->u64() / ((cfg_.ple_dim / 32u) * 18u);
+            if (n_rows != pack_rows) {
+                err = "ple override row count mismatch: file has " + std::to_string(n_rows) +
+                      ", pack expects " + std::to_string(pack_rows);
+                return false;
+            }
+        }
+        if (!ple_reader_.open(ple_override_path_, 0, n_rows, /*max_inflight=*/32, /*cache_rows=*/0, err, ple_row_bytes_)) {
+            return false;
+        }
+        std::fprintf(stderr, "[Sinter] Using external %s PLE table (%llu rows, %u B/row, 0 RAM): %s\n",
+                     ple_override_dtype_.c_str(), (unsigned long long)n_rows, ple_row_bytes_, ple_override_path_.c_str());
+    } else if (const auto* ple_t = ts->get("per_layer_token_embd.weight")) {
+        ple_format_ = 0u;
+        ple_row_bytes_ = (cfg_.ple_dim / 32u) * 18u;  // 72 bytes for hd=128
         const uint64_t ple_off = gguf_sec.offset + ple_t->get("offset")->u64();
-        const uint32_t row_bytes = (cfg_.ple_dim / 32u) * 18u;  // 72 bytes for hd=128
-        const uint64_t n_rows = ple_t->get("bytes")->u64() / row_bytes;
-        if (!ple_reader_.open(basalt_path, ple_off, n_rows, /*max_inflight=*/32, /*cache_rows=*/0, err, row_bytes)) {
+        const uint64_t n_rows = ple_t->get("bytes")->u64() / ple_row_bytes_;
+        if (!ple_reader_.open(basalt_path, ple_off, n_rows, /*max_inflight=*/32, /*cache_rows=*/0, err, ple_row_bytes_)) {
             return false;
         }
     }
-
     // 9. Build FP64 RoPE cos/sin tables [max_seq, 32]
     const uint32_t half_rot = cfg_.rope_dim / 2u;
     buf_cos_tab_ = dev_->alloc(size_t(cfg_.max_seq) * half_rot * sizeof(float));
@@ -952,13 +990,37 @@ void Qwen4MetalEngine::run_stq_expert(uint32_t layer, uint32_t expert_id, uint32
     stream_->memory_barrier();
 }
 
+void Qwen4MetalEngine::decode_ple_row(const uint8_t* src, float* dst, uint32_t dim) const noexcept {
+    if (ple_format_ == 2u) {
+        // Lossless BF16: 2 bytes/elem
+        for (uint32_t i = 0; i < dim; ++i) {
+            uint16_t b;
+            std::memcpy(&b, src + size_t(i) * 2u, 2u);
+            uint32_t f = uint32_t(b) << 16;
+            std::memcpy(&dst[i], &f, 4u);
+        }
+    } else if (ple_format_ == 1u) {
+        // Q8_0: 34 bytes per 32 values
+        const uint32_t nb = dim / 32u;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * 34u;
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2u);
+            const float d = fp16_to_f32(dh);
+            const auto* qs = reinterpret_cast<const int8_t*>(blk + 2u);
+            for (uint32_t j = 0; j < 32u; ++j) dst[b * 32u + j] = float(qs[j]) * d;
+        }
+    } else {
+        dequant_iq4_nl_row(src, dst, dim);
+    }
+}
+
 int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint32_t pos, bool compute_logits) {
     // 1. Issue async direct-SSD PLE read for this token (overlaps embedding + Layer 0!)
     uint32_t ple_rows[16];
-    uint8_t ple_raw[16 * 72];
+    uint8_t ple_raw[16 * 256];
     compute_ple_rows(token, prev0, prev1, cfg_, ple_rows);
     auto ple_ticket = ple_reader_.issue(ple_rows, 16, ple_raw);
-
     // 2. Token embedding lookup (Q8_0) -> broadcast across 4 HC streams in buf_R_
     float emb[2048];
     embed_token_q8_0(token, emb);
@@ -985,7 +1047,7 @@ int32_t Qwen4MetalEngine::step(int32_t token, int32_t prev0, int32_t prev1, uint
             ple_reader_.collect(ple_ticket, perr);
             auto* pe = static_cast<float*>(buf_ple_emb_.host_ptr());
             for (uint32_t h = 0; h < 16u; ++h) {
-                dequant_iq4_nl_row(ple_raw + h * 72u, pe + h * cfg_.ple_dim, cfg_.ple_dim);
+                decode_ple_row(ple_raw + size_t(h) * ple_row_bytes_, pe + h * cfg_.ple_dim, cfg_.ple_dim);
             }
             stream_->begin();
             run_bf16_gemv("blk.1.ple_key.weight", buf_ple_emb_, buf_ple_key_);
@@ -1321,7 +1383,7 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
     if (T == 0 || T > kMaxPrefillChunk) return;
     // 1. Issue async direct-SSD PLE reads for all T tokens simultaneously (overlaps embedding + Layer 0!)
     std::vector<uint32_t> ple_rows(size_t(T) * 16u);
-    std::vector<uint8_t> ple_raw(size_t(T) * 16u * 72u);
+    std::vector<uint8_t> ple_raw(size_t(T) * 16u * ple_row_bytes_);
     for (uint32_t t = 0; t < T; ++t) {
         const int32_t p0 = (t >= 2) ? tokens[t - 2] : ((t == 1) ? prev1_init : prev0_init);
         const int32_t p1 = (t >= 1) ? tokens[t - 1] : prev1_init;
@@ -1358,8 +1420,8 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
             auto* pe = static_cast<float*>(pbuf_ple_emb_.host_ptr());
             for (uint32_t t = 0; t < T; ++t) {
                 for (uint32_t h = 0; h < 16u; ++h) {
-                    dequant_iq4_nl_row(ple_raw.data() + (size_t(t) * 16u + h) * 72u,
-                                       pe + size_t(t) * cfg_.n_embd + h * cfg_.ple_dim, cfg_.ple_dim);
+                    decode_ple_row(ple_raw.data() + (size_t(t) * 16u + h) * ple_row_bytes_,
+                                   pe + size_t(t) * cfg_.n_embd + h * cfg_.ple_dim, cfg_.ple_dim);
                 }
             }
             stream_->begin();

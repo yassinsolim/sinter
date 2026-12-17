@@ -8,23 +8,25 @@
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: sinter-run <model.basalt> <sinter.metallib> [prompt] [max_tokens] [max_seq]\n");
+        std::fprintf(stderr, "Usage: sinter-run <model.basalt> <sinter.metallib> [prompt] [max_tokens] [max_seq] [ple_bf16.bin]\n");
         return 1;
     }
-    const std::string model_path = argv[1];
-    const std::string lib_path   = argv[2];
-    const std::string prompt     = (argc >= 4) ? argv[3] : "The capital of France is";
-    const uint32_t max_tokens    = (argc >= 5) ? uint32_t(std::atoi(argv[4])) : 32u;
-    const uint32_t max_seq       = (argc >= 6) ? uint32_t(std::atoi(argv[5])) : 4096u;
+    const std::string basalt_path   = argv[1];
+    const std::string metallib_path = argv[2];
+    const std::string prompt        = (argc >= 4) ? argv[3] : "The capital of France is";
+    const uint32_t    max_tokens    = (argc >= 5) ? uint32_t(std::atoi(argv[4])) : 32;
+    const uint32_t    max_seq       = (argc >= 6) ? uint32_t(std::atoi(argv[5])) : 4096;
+    const std::string ple_override  = (argc >= 7) ? argv[6] : "";
 
     basalt::metal::Qwen4MetalEngine engine;
+    if (!ple_override.empty()) engine.set_ple_override(ple_override, "bf16");
     std::string err;
-    if (!engine.load(model_path, lib_path, max_seq, err)) {
+    if (!engine.load(basalt_path, metallib_path, max_seq, err)) {
         std::fprintf(stderr, "Load failed: %s\n", err.c_str());
         return 1;
     }
 
-    std::printf("\nPrompt: %s\nOutput: ", prompt.c_str());
+    std::printf("Prompt: %s\nOutput: ", prompt.c_str());
     std::fflush(stdout);
 
     std::string output;

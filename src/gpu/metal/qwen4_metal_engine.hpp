@@ -125,6 +125,13 @@ public:
     /// Enable/disable DFlash2 speculative decoding (loaded automatically when pack contains `dflash2`).
     bool has_dflash2() const noexcept { return df2_loaded_; }
     void set_speculative(bool on) noexcept { use_speculative_ = on; }
+
+    /// Override the pack's PLE lookup table with an external flat NVMe file (e.g. lossless BF16 `ple_bf16.bin`, 0 extra RAM!).
+    /// Supported dtypes: "iq4_nl" (72 B/row), "q8_0" (136 B/row), "bf16" (256 B/row).
+    void set_ple_override(const std::string& path, const std::string& dtype = "bf16") {
+        ple_override_path_ = path;
+        ple_override_dtype_ = dtype;
+    }
     bool generate(const std::string& prompt,
                   uint32_t max_tokens,
                   const SamplingParams& sp,
@@ -313,6 +320,11 @@ private:
     uint32_t try_restore_prefix_from_disk(const std::vector<int32_t>& tokens);
     void restore_prefix_checkpoint(const PrefixCheckpoint& cp);
     void clear_prefix_cache();
+    std::string ple_override_path_;
+    std::string ple_override_dtype_ = "iq4_nl";
+    uint32_t ple_row_bytes_ = 72;   // 72 (IQ4_NL), 136 (Q8_0), or 256 (BF16)
+    uint32_t ple_format_ = 0;       // 0 = IQ4_NL, 1 = Q8_0, 2 = BF16
+    void decode_ple_row(const uint8_t* src, float* dst, uint32_t dim) const noexcept;
 
     void df2_commit_taps(uint32_t T, uint32_t pos0);
     void df2_draft_block(int32_t anchor, uint32_t pos0, int32_t out_drafts[7]);

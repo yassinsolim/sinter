@@ -381,6 +381,8 @@ struct ServerState {
     std::string metallib_path;
     std::string alias = "qwen4-local";
     std::string cache_dir;
+    std::string ple_override;
+    std::string ple_dtype = "bf16";
     uint32_t max_seq = 65536;
     uint32_t idle_seconds = 300;
 
@@ -393,6 +395,7 @@ struct ServerState {
             std::fprintf(stderr, "[sinter-serve] Loading %s (max_seq=%u)...\n",
                          model_path.c_str(), max_seq);
             if (!cache_dir.empty()) engine.set_prefix_cache_dir(cache_dir);
+            if (!ple_override.empty()) engine.set_ple_override(ple_override, ple_dtype);
             if (!engine.load(model_path, metallib_path, max_seq, err)) return false;
         }
         last_used = std::chrono::steady_clock::now();
@@ -424,6 +427,8 @@ int main(int argc, char** argv) {
         else if (a == "--ctx-size" || a == "-c")     st.max_seq = uint32_t(std::atoi(next().c_str()));
         else if (a == "--sleep-idle-seconds")        st.idle_seconds = uint32_t(std::atoi(next().c_str()));
         else if (a == "--cache-dir")                 st.cache_dir = next();
+        else if (a == "--ple-override")              st.ple_override = next();
+        else if (a == "--ple-dtype")                 st.ple_dtype = next();
     }
     if (st.cache_dir.empty()) {
         if (const char* home = std::getenv("HOME")) {
