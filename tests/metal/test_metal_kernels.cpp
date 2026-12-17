@@ -152,7 +152,7 @@ void test_and_bench_nvfp4(MetalDevice& dev, MetalStream& stream) {
 
     auto pso = dev.get_pipeline("gemv_nvfp4_f32");
     GemvParams params{rows, cols, mscale};
-    const Dim3 grid{(rows + 15) / 16, 1, 1};
+    const Dim3 grid{(rows + 3) / 4, 1, 1};
     const Dim3 tg{128, 1, 1};
 
     stream.begin();
@@ -166,7 +166,7 @@ void test_and_bench_nvfp4(MetalDevice& dev, MetalStream& stream) {
     auto bx = dev.alloc(size_t(b_cols) * sizeof(float));
     auto by = dev.alloc(size_t(b_rows) * sizeof(float));
     GemvParams bp{b_rows, b_cols, 1.0f};
-    const Dim3 bgrid{(b_rows + 15) / 16, 1, 1};
+    const Dim3 bgrid{(b_rows + 3) / 4, 1, 1};
 
     const int iters = 200;
     stream.begin();
@@ -733,6 +733,106 @@ void test_qwen4_ops(MetalDevice& dev, MetalStream& stream) {
         const double ms = stream.commit_and_wait();
         check_err("qsa_decode_attn_f16kv", O, ref.data(), size_t(nq) * D, 1e-3f);
         std::printf("[BENCH ] qsa_decode_attn [seq=128]   %.3f ms/layer\n", ms);
+    }
+
+    // 6. STQ-Trellis FWHT-128 + PAIR1 GEMV parity (rate n=44 -> 2.750 bpw, shape 512x2048)
+    {
+        struct Fwht128Params { uint32_t n, scale_before; };
+        struct StqGemvParams { uint32_t n_in, n_out, rate_n; };
+        const uint32_t n_in = 2048, n_out = 512, rate_n = 44;  // 2.750 bpw
+        const uint32_t kt_n = n_in / 16, ot_n = n_out / 16, W_words = rate_n / 2;
+
+        // Test FWHT-128 parity
+        auto x_buf = dev.alloc(n_in * sizeof(float));
+        auto suh_buf = dev.alloc(n_in * sizeof(uint16_t));
+        auto xp_buf = dev.alloc(n_in * sizeof(float));
+        auto* x = static_cast<float*>(x_buf.host_ptr());
+        auto* suh = static_cast<uint16_t*>(suh_buf.host_ptr());
+        auto* xp = static_cast<float*>(xp_buf.host_ptr());
+        std::mt19937 rng(53);
+        std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+        for (uint32_t i = 0; i < n_in; ++i) { x[i] = uf(rng); suh[i] = f32_to_fp16(0.5f + 0.5f * uf(rng)); }
+
+        std::vector<float> xp_ref(n_in);
+        for (uint32_t i = 0; i < n_in; ++i) xp_ref[i] = x[i] * fp16_to_f32(suh[i]);
+        const float inv_s = 1.0f / std::sqrt(128.0f);
+        for (uint32_t b0 = 0; b0 < n_in; b0 += 128) {
+            for (uint32_t len = 1; len < 128; len <<= 1)
+                for (uint32_t i = 0; i < 128; i += len << 1)
+                    for (uint32_t j = 0; j < len; ++j) {
+                        float a = xp_ref[b0 + i + j], b = xp_ref[b0 + i + j + len];
+                        xp_ref[b0 + i + j] = a + b;
+                        xp_ref[b0 + i + j + len] = a - b;
+                    }
+            for (uint32_t i = 0; i < 128; ++i) xp_ref[b0 + i] *= inv_s;
+        }
+        auto pso_fwht = dev.get_pipeline("stq_fwht128_f32");
+        Fwht128Params fp{n_in, 1};
+        stream.begin();
+        stream.dispatch(pso_fwht, {n_in / 128, 1, 1}, {128, 1, 1},
+                        {{&x_buf, 0, 0}, {&suh_buf, 0, 1}, {&xp_buf, 0, 2}}, {{&fp, sizeof(fp), 3}});
+        stream.commit_and_wait();
+        check_err("stq_fwht128_f32", xp, xp_ref.data(), n_in, 1e-4f);
+
+        // Test PAIR1 GEMV parity + throughput benchmark
+        const size_t total_words = size_t(ot_n) * kt_n * W_words;
+        auto w_buf = dev.alloc(total_words * sizeof(uint32_t));
+        auto y_buf = dev.alloc(n_out * sizeof(float));
+        auto* W = static_cast<uint32_t*>(w_buf.host_ptr());
+        auto* y = static_cast<float*>(y_buf.host_ptr());
+        for (size_t i = 0; i < total_words; ++i) W[i] = rng();
+
+        // CPU reference for PAIR1 n=44 (mult=0xF75D60FF, rot=19, mask0=0x8E6E8F9A, mask1=0x8E258FFE)
+        std::vector<float> y_ref(n_out, 0.0f);
+        auto decode_pair_cpu = [](uint32_t cw, float& w0, float& w1) {
+            const uint32_t prod = cw * 0xF75D60FFu;
+            const uint32_t h0 = prod & 0x8E6E8F9Au;
+            const uint32_t rot = (prod << 19) | (prod >> 13);
+            const uint32_t h1 = rot & 0x8E258FFEu;
+            __fp16 a0, b0, a1, b1;
+            uint16_t u0 = uint16_t(h0 & 0xFFFFu), u1 = uint16_t(h0 >> 16);
+            uint16_t v0 = uint16_t(h1 & 0xFFFFu), v1 = uint16_t(h1 >> 16);
+            std::memcpy(&a0, &u0, 2); std::memcpy(&b0, &u1, 2);
+            std::memcpy(&a1, &v0, 2); std::memcpy(&b1, &v1, 2);
+            w0 = float((__fp16)((__fp16)(a0 + b0) * (__fp16)4096.0f));
+            w1 = float((__fp16)((__fp16)(a1 + b1) * (__fp16)4096.0f));
+        };
+        for (uint32_t nt = 0; nt < ot_n; ++nt) {
+            const size_t band_base = size_t(nt >> 1) * kt_n * 2 * W_words + size_t(nt & 1u) * W_words;
+            for (uint32_t kt = 0; kt < kt_n; ++kt) {
+                const uint32_t* tile = W + band_base + size_t(kt) * 2 * W_words;
+                for (uint32_t p = 0; p < 128; ++p) {
+                    const uint32_t t_idx = p >> 2, j0 = (p & 3u) << 1;
+                    const uint32_t out_r = (t_idx >> 2) + 8u * (j0 >> 2);
+                    const uint32_t in0 = (t_idx & 3u) * 2u + ((j0 & 2u) ? 8u : 0u);
+                    const int e = int(((2u * p + 2u) * rate_n) >> 4);
+                    const int hi = (e - 1) >> 5, s = ((hi + 1) << 5) - e;
+                    uint32_t cw = (s == 0) ? (tile[hi] & 0xFFFFu)
+                                           : (((tile[hi] >> s) | (tile[hi == 0 ? int(W_words - 1) : hi - 1] << (32 - s))) & 0xFFFFu);
+                    float w0, w1;
+                    decode_pair_cpu(cw, w0, w1);
+                    y_ref[nt * 16 + out_r] += w0 * xp_ref[kt * 16 + in0] + w1 * xp_ref[kt * 16 + in0 + 1];
+                }
+            }
+        }
+
+        auto pso_stq = dev.get_pipeline("gemv_stq_pair1_f32");
+        StqGemvParams sp{n_in, n_out, rate_n};
+        stream.begin();
+        stream.dispatch(pso_stq, {ot_n, 1, 1}, {128, 1, 1},
+                        {{&w_buf, 0, 0}, {&xp_buf, 0, 1}, {&y_buf, 0, 2}}, {{&sp, sizeof(sp), 3}});
+        stream.commit_and_wait();
+        check_err("gemv_stq_pair1(2.75b)", y, y_ref.data(), n_out, 1e-3f);
+
+        const int iters = 200;
+        stream.begin();
+        for (int i = 0; i < iters; ++i) {
+            stream.dispatch(pso_stq, {ot_n, 1, 1}, {128, 1, 1},
+                            {{&w_buf, 0, 0}, {&xp_buf, 0, 1}, {&y_buf, 0, 2}}, {{&sp, sizeof(sp), 3}});
+        }
+        const double ms = stream.commit_and_wait();
+        const double gbps = (double(w_buf.bytes() + xp_buf.bytes() + y_buf.bytes()) * iters / 1e9) / (ms / 1e3);
+        std::printf("[BENCH ] gemv_stq_pair1 [512x2048] %.3f ms/iter  %.1f GB/s\n", ms / iters, gbps);
     }
 }
 
