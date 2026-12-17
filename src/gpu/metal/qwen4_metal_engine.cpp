@@ -112,6 +112,13 @@ struct SwigluParams          { uint32_t n; };
 struct MoeCombineParams      { uint32_t n_embd, k; };
 struct StqHadParams          { uint32_t n, mode; };
 struct StqGemvParams    { uint32_t n_in, n_out, rate_n, row_idx; };
+struct Df2GemmParams  { uint32_t M, N, K; };
+struct Df2NormParams  { uint32_t rows, cols; float eps; };
+struct Df2RopeParams  { uint32_t T, n_heads, head_dim, pos0; float theta; };
+struct DynConvParams  { uint32_t T, H, group, ld_dyn, d_off, b_off, mode; };
+struct Df2RingParams  { uint32_t T, pos0, cap, n_kv, head_dim; };
+struct Df2AttnParams  { uint32_t T, pos0, min_pos, window, cap, n_head, n_kv, head_dim; float scale; };
+struct Df2TapParams   { uint32_t T, n_embd, slot_k; };
 
 }  // namespace
 
@@ -224,6 +231,10 @@ void Qwen4MetalEngine::unload() {
     qsa_idx_dead_.clear();
     qsa_idx_pooled_.clear();
     ple_hist_ = {};
+    buf_df2_ = {};
+    df2_k_ring_.clear();
+    df2_v_ring_.clear();
+    df2_loaded_ = false;
     dev_.reset();
     loaded_ = false;
 }
@@ -423,7 +434,13 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_ple_norm_conv_b_ = dev_->get_pipeline("ple_norm_conv_batch_f32");
     p_ple_gate_      = dev_->get_pipeline("ple_gate_f32");
     p_ple_norm_conv_ = dev_->get_pipeline("ple_norm_conv_f32");
-    // 7. Load weight sections into UMA MetalBuffers (using pread to avoid polluting page cache)
+    p_df2_q8_gemm_   = dev_->get_pipeline("gemm_q8_0_batch_f32");
+    p_df2_rmsnorm_   = dev_->get_pipeline("rmsnorm_bf16_w_f32");
+    p_df2_rope_      = dev_->get_pipeline("df2_rope_f32");
+    p_df2_dynconv_   = dev_->get_pipeline("df2_dyn_conv2_f32");
+    p_df2_ring_app_  = dev_->get_pipeline("df2_kv_ring_append_f16");
+    p_df2_attn_      = dev_->get_pipeline("df2_gqa_window_attn_f32");
+    p_df2_copy_tap_  = dev_->get_pipeline("df2_copy_tap_f32");
     const int fd = ::open(basalt_path.c_str(), O_RDONLY);
     if (fd < 0) { err = "failed to open " + basalt_path; return false; }
     ::fcntl(fd, F_NOCACHE, 1);
@@ -640,10 +657,79 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     pbuf_ple_val_   = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
     pbuf_ple_gate_  = dev_->alloc(size_t(Tmax) * cfg_.hc * sizeof(float));
 
+    // 13. Load optional DFlash2 5-layer speculative drafter (524 MiB) if present in pack
+    if (const auto* df2_meta = mf_.meta().get("dflash2")) {
+        const auto r_df2 = mf_.range("dflash2");
+        if (!r_df2.empty()) {
+            if (const auto* v = df2_meta->get("layers"))        df2_layers_ = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("block"))         df2_block_  = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("mask_token_id")) df2_mask_id_= int32_t(v->i64());
+            if (const auto* v = df2_meta->get("window"))        df2_window_ = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("heads"))         df2_n_head_ = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("kv_heads"))      df2_n_kv_   = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("head_dim"))      df2_head_dim_ = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("ff"))            df2_ff_     = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("conv_group"))    df2_conv_group_ = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("rank"))          df2_rank_   = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("top_k"))         df2_top_k_  = uint32_t(v->u64());
+            if (const auto* v = df2_meta->get("rope_theta"))    df2_theta_  = float(v->num());
+            if (const auto* v = df2_meta->get("eps"))           df2_eps_    = float(v->num());
+            if (const auto* tl = df2_meta->get("target_layers"); tl && tl->items.size() == 5) {
+                for (int i = 0; i < 5; ++i) df2_targets_[i] = uint32_t(tl->items[i].u64());
+            }
+            if (const auto* tmap = df2_meta->get("tensors"); tmap && tmap->is_object()) {
+                for (const auto& [name, obj] : tmap->members) {
+                    Df2Tensor t;
+                    if (const auto* v = obj.get("offset")) t.offset = v->u64();
+                    if (const auto* v = obj.get("bytes"))  t.bytes  = v->u64();
+                    if (const auto* sh = obj.get("shape"); sh && sh->is_array()) {
+                        if (sh->items.size() >= 1) t.rows = uint32_t(sh->items[0].u64());
+                        if (sh->items.size() >= 2) t.cols = uint32_t(sh->items[1].u64());
+                    }
+                    df2_map_[name] = t;
+                }
+            }
+            const int dfd = ::open(basalt_path.c_str(), O_RDONLY);
+            if (dfd >= 0) {
+                ::fcntl(dfd, F_NOCACHE, 1);
+                buf_df2_ = dev_->alloc(r_df2.bytes);
+                std::string derr;
+                if (pread_all(dfd, buf_df2_.host_ptr(), r_df2.bytes, r_df2.offset, derr)) {
+                    df2_cap_ = df2_window_ + 64u;
+                    for (uint32_t l = 0; l < df2_layers_; ++l) {
+                        const size_t rbytes = size_t(df2_cap_) * df2_n_kv_ * df2_head_dim_ * sizeof(uint16_t);
+                        df2_k_ring_.push_back(dev_->alloc(rbytes));
+                        df2_v_ring_.push_back(dev_->alloc(rbytes));
+                    }
+                    df2_taps_   = dev_->alloc(size_t(Tmax) * 5u * cfg_.n_embd * sizeof(float));
+                    df2_ctx_    = dev_->alloc(size_t(Tmax) * cfg_.n_embd * sizeof(float));
+                    df2_x_      = dev_->alloc(size_t(df2_block_) * cfg_.n_embd * sizeof(float));
+                    df2_xn_     = dev_->alloc(size_t(df2_block_) * cfg_.n_embd * sizeof(float));
+                    df2_dyn_    = dev_->alloc(size_t(df2_block_) * 512u * sizeof(float));
+                    df2_tmp_    = dev_->alloc(size_t(df2_block_) * cfg_.n_embd * sizeof(float));
+                    df2_q_      = dev_->alloc(size_t(df2_block_) * df2_n_head_ * df2_head_dim_ * sizeof(float));
+                    df2_k_      = dev_->alloc(size_t(Tmax) * df2_n_kv_ * df2_head_dim_ * sizeof(float));
+                    df2_v_      = dev_->alloc(size_t(Tmax) * df2_n_kv_ * df2_head_dim_ * sizeof(float));
+                    df2_attn_   = dev_->alloc(size_t(df2_block_) * df2_n_head_ * df2_head_dim_ * sizeof(float));
+                    df2_gate_   = dev_->alloc(size_t(df2_block_) * df2_ff_ * sizeof(float));
+                    df2_up_     = dev_->alloc(size_t(df2_block_) * df2_ff_ * sizeof(float));
+                    df2_h_      = dev_->alloc(size_t(df2_block_) * df2_ff_ * sizeof(float));
+                    df2_selh_   = dev_->alloc(size_t(df2_block_) * df2_rank_ * sizeof(float));
+                    df2_logits_ = dev_->alloc(size_t(df2_block_) * cfg_.vocab_size * sizeof(float));
+                    df2_loaded_ = true;
+                    if (const char* env = std::getenv("SINTER_SPECULATIVE")) {
+                        use_speculative_ = (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+                    }
+                }
+            }
+        }
+    }
+
     reset_state();
     loaded_ = true;
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[Sinter] Loaded Qwen4-35B-A3B STQ-2.75bpw in %.2fs | Metal GPU alloc = %.2f GiB\n",
+    std::printf("[Sinter] Loaded Qwen4-35B-A3B STQ-2.75bpw%s in %.2fs | Metal GPU alloc = %.2f GiB\n",
+                df2_loaded_ ? " + DFlash2" : "",
                 load_s, double(dev_->current_allocated_bytes()) / (1024.0 * 1024.0 * 1024.0));
     return true;
 }
@@ -1170,9 +1256,9 @@ void Qwen4MetalEngine::run_hc_read_batch(const std::string& prefix, uint32_t T, 
 }
 
 void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
-                                     int32_t prev0_init, int32_t prev1_init, bool compute_last_logits) {
+                                     int32_t prev0_init, int32_t prev1_init, bool compute_last_logits,
+                                     bool compute_all_logits) {
     if (T == 0 || T > kMaxPrefillChunk) return;
-
     // 1. Issue async direct-SSD PLE reads for all T tokens simultaneously (overlaps embedding + Layer 0!)
     std::vector<uint32_t> ple_rows(size_t(T) * 16u);
     std::vector<uint8_t> ple_raw(size_t(T) * 16u * 72u);
@@ -1242,13 +1328,25 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
         // ---- Half 1: Mixer (M5 NAX INT8 GEMM for all dense_i8 projections!) ----
         run_hc_read_batch(pfx + "hc_attn_", T, /*compute_inject=*/true, pbuf_inj_);
 
+        // DFlash2 GPU tap capture (zero CPU-GPU sync!)
+        if (df2_loaded_ && use_speculative_) {
+            for (uint32_t k = 0; k < 5u; ++k) {
+                if (l == df2_targets_[k] + 1u) {
+                    Df2TapParams tp{T, cfg_.n_embd, k};
+                    stream_->dispatch(p_df2_copy_tap_, {(cfg_.n_embd + 127u) / 128u, T, 1}, {128, 1, 1},
+                                      {{&pbuf_mixed_, 0, 0}, {&df2_taps_, 0, 1}},
+                                      {{&tp, sizeof(tp), 2}});
+                    break;
+                }
+            }
+        }
+
         if (!is_qsa) {
             run_i8_gemm_nax(pfx + "attn_qkv.weight", pbuf_mixed_, pbuf_qkv_, T);
             run_i8_gemm_nax(pfx + "attn_gate.weight", pbuf_mixed_, pbuf_z_, T);
             run_bf16_gemm_batch(pfx + "ssm_alpha.weight", pbuf_mixed_, pbuf_alpha_, T);
             run_bf16_gemm_batch(pfx + "ssm_beta.weight", pbuf_mixed_, pbuf_beta_, T);
             stream_->memory_barrier();
-
             GdnBatchParams gp{T, cfg_.ssm_k_heads, cfg_.ssm_v_heads, cfg_.ssm_state_size, C, cfg_.rms_eps, 0};
             stream_->dispatch(p_gdn_conv_b_, {(C + 127u) / 128u, 1, 1}, {128, 1, 1},
                               {{&pbuf_qkv_, 0, 0},
@@ -1406,7 +1504,33 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
 
     stream_->commit_and_wait();
 
-    if (!compute_last_logits) return;
+    if (!compute_last_logits && !compute_all_logits) return;
+
+    if (compute_all_logits && T <= df2_block_) {
+        // Compute output_hc + NAX INT8 head_i8 GEMM for ALL T rows in ONE batched dispatch!
+        stream_->begin();
+        run_hc_read_batch("output_hc_", T, /*compute_inject=*/false, pbuf_inj_);
+        QuantI8Params qp{T, cfg_.n_embd};
+        stream_->dispatch(p_quant_i8_rows_, {T, 1, 1}, {256, 1, 1},
+                          {{&pbuf_mixed_, 0, 0}, {&pbuf_act_i8_, 0, 1}, {&pbuf_act_sc_, 0, 2}},
+                          {{&qp, sizeof(qp), 3}});
+        stream_->memory_barrier();
+        GemmNaxParams hgp{int32_t(T), int32_t(cfg_.vocab_size), int32_t(cfg_.n_embd)};
+        stream_->dispatch(p_gemm_nax_i8_, {(cfg_.vocab_size + 63u) / 64u, (T + 63u) / 64u, 1}, {128, 1, 1},
+                          {{&pbuf_act_i8_, 0, 0},
+                           {&buf_head_i8_, 0, 1},
+                           {&pbuf_act_sc_, 0, 2},
+                           {&buf_head_i8_, head_scales_off_, 3},
+                           {&df2_logits_, 0, 4}},
+                          {{&hgp, sizeof(hgp), 5}});
+        stream_->commit_and_wait();
+        if (compute_last_logits) {
+            std::memcpy(buf_logits_.host_ptr(),
+                        static_cast<const float*>(df2_logits_.host_ptr()) + size_t(T - 1u) * cfg_.vocab_size,
+                        size_t(cfg_.vocab_size) * sizeof(float));
+        }
+        return;
+    }
 
     // Copy last token's final residual pbuf_R_[T-1] -> buf_R_ and run output_hc + head_i8 once!
     std::memcpy(buf_R_.host_ptr(),
@@ -1422,6 +1546,277 @@ void Qwen4MetalEngine::prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t
                        {&buf_logits_, 0, 3}},
                       {{&head_p, sizeof(head_p), 4}});
     stream_->commit_and_wait();
+}
+
+void Qwen4MetalEngine::snapshot_recurrent_state() {
+    size_t gs_tot = 0, gc_tot = 0;
+    for (const auto& b : gdn_state_) gs_tot += b.bytes();
+    for (const auto& b : gdn_conv_hist_) gc_tot += b.bytes();
+    snap_gdn_state_.resize(gs_tot);
+    snap_gdn_conv_.resize(gc_tot);
+    snap_ple_hist_.resize(ple_hist_.bytes());
+    size_t off = 0;
+    for (const auto& b : gdn_state_) { std::memcpy(snap_gdn_state_.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (const auto& b : gdn_conv_hist_) { std::memcpy(snap_gdn_conv_.data() + off, b.host_ptr(), b.bytes()); off += b.bytes(); }
+    std::memcpy(snap_ple_hist_.data(), ple_hist_.host_ptr(), ple_hist_.bytes());
+}
+
+void Qwen4MetalEngine::restore_recurrent_state() {
+    size_t off = 0;
+    for (auto& b : gdn_state_) { std::memcpy(b.host_ptr(), snap_gdn_state_.data() + off, b.bytes()); off += b.bytes(); }
+    off = 0;
+    for (auto& b : gdn_conv_hist_) { std::memcpy(b.host_ptr(), snap_gdn_conv_.data() + off, b.bytes()); off += b.bytes(); }
+    std::memcpy(ple_hist_.host_ptr(), snap_ple_hist_.data(), ple_hist_.bytes());
+}
+
+void Qwen4MetalEngine::df2_commit_taps(uint32_t T, uint32_t pos0) {
+    if (!df2_loaded_ || T == 0) return;
+    stream_->begin();
+    // 1. ctx = fc(taps[T, 10240]) -> [T, 2048]
+    const auto& fc = df2_map_.at("fc.weight");
+    Df2GemmParams gfc{T, cfg_.n_embd, 5u * cfg_.n_embd};
+    stream_->dispatch(p_df2_q8_gemm_, {(cfg_.n_embd + 3u) / 4u, (T + 3u) / 4u, 1}, {128, 1, 1},
+                      {{&buf_df2_, fc.offset, 0}, {&df2_taps_, 0, 1}, {&df2_ctx_, 0, 2}},
+                      {{&gfc, sizeof(gfc), 3}});
+    stream_->memory_barrier();
+    // 2. ctx = RMSNorm(ctx, hidden_norm.weight)
+    Df2NormParams np{T, cfg_.n_embd, df2_eps_};
+    stream_->dispatch(p_df2_rmsnorm_, {(T + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&df2_ctx_, 0, 0}, {&buf_df2_, df2_map_.at("hidden_norm.weight").offset, 1}, {&df2_ctx_, 0, 2}},
+                      {{&np, sizeof(np), 3}});
+    stream_->memory_barrier();
+    // 3. For each of 5 drafter layers: K/V proj -> k_norm -> RoPE -> ring append
+    const uint32_t KV = df2_n_kv_ * df2_head_dim_;
+    for (uint32_t l = 0; l < df2_layers_; ++l) {
+        const std::string lp = "layers." + std::to_string(l) + ".self_attn.";
+        Df2GemmParams gkv{T, KV, cfg_.n_embd};
+        stream_->dispatch(p_df2_q8_gemm_, {(KV + 3u) / 4u, (T + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "k_proj.weight").offset, 0}, {&df2_ctx_, 0, 1}, {&df2_k_, 0, 2}},
+                          {{&gkv, sizeof(gkv), 3}});
+        stream_->dispatch(p_df2_q8_gemm_, {(KV + 3u) / 4u, (T + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "v_proj.weight").offset, 0}, {&df2_ctx_, 0, 1}, {&df2_v_, 0, 2}},
+                          {{&gkv, sizeof(gkv), 3}});
+        stream_->memory_barrier();
+        Df2NormParams knp{T * df2_n_kv_, df2_head_dim_, df2_eps_};
+        stream_->dispatch(p_df2_rmsnorm_, {(knp.rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                          {{&df2_k_, 0, 0}, {&buf_df2_, df2_map_.at(lp + "k_norm.weight").offset, 1}, {&df2_k_, 0, 2}},
+                          {{&knp, sizeof(knp), 3}});
+        stream_->memory_barrier();
+        Df2RopeParams rp{T, df2_n_kv_, df2_head_dim_, pos0, df2_theta_};
+        stream_->dispatch(p_df2_rope_, {1, df2_n_kv_, T}, {df2_head_dim_ / 2u, 1, 1},
+                          {{&df2_k_, 0, 0}}, {{&rp, sizeof(rp), 1}});
+        stream_->memory_barrier();
+        Df2RingParams rgp{T, pos0, df2_cap_, df2_n_kv_, df2_head_dim_};
+        stream_->dispatch(p_df2_ring_app_, {(T * KV + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_k_, 0, 0}, {&df2_v_, 0, 1}, {&df2_k_ring_[l], 0, 2}, {&df2_v_ring_[l], 0, 3}},
+                          {{&rgp, sizeof(rgp), 4}});
+        stream_->memory_barrier();
+    }
+    stream_->commit_and_wait();
+}
+
+void Qwen4MetalEngine::df2_draft_block(int32_t anchor, uint32_t pos0, int32_t out_drafts[7]) {
+    const uint32_t B = df2_block_;      // 8
+    const uint32_t D1 = B - 1u;         // 7
+    const uint32_t N = cfg_.n_embd;     // 2048
+    const uint32_t KV = df2_n_kv_ * df2_head_dim_;
+
+    // Row 0 = anchor embedding, Rows 1..7 = mask_token_id embedding
+    auto* x_h = static_cast<float*>(df2_x_.host_ptr());
+    embed_token_q8_0(anchor, x_h);
+    float mask_emb[2048];
+    embed_token_q8_0(df2_mask_id_, mask_emb);
+    for (uint32_t r = 1; r < B; ++r) std::memcpy(x_h + size_t(r) * N, mask_emb, N * sizeof(float));
+
+    stream_->begin();
+    for (uint32_t l = 0; l < df2_layers_; ++l) {
+        const std::string lp = "layers." + std::to_string(l) + ".";
+        // ---- Attention sublayer ----
+        Df2NormParams np{B, N, df2_eps_};
+        stream_->dispatch(p_df2_rmsnorm_, {(B + 3u) / 4u, 1, 1}, {128, 1, 1},
+                          {{&df2_x_, 0, 0}, {&buf_df2_, df2_map_.at(lp + "input_layernorm.weight").offset, 1}, {&df2_xn_, 0, 2}},
+                          {{&np, sizeof(np), 3}});
+        stream_->memory_barrier();
+        BatchGemmParams gconv{B, 512u, N};
+        stream_->dispatch(p_gemm_bf16_batch_, {(512u + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "attention_conv.kernel_projection.weight").offset, 0},
+                           {&df2_xn_, 0, 1}, {&df2_dyn_, 0, 2}},
+                          {{&gconv, sizeof(gconv), 3}});
+        stream_->memory_barrier();
+        DynConvParams dc0{B, N, df2_conv_group_, 512u, 0u, 0u, 0u};
+        stream_->dispatch(p_df2_dynconv_, {(B * N + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_xn_, 0, 0}, {&df2_dyn_, 0, 1},
+                           {&buf_df2_, df2_map_.at(lp + "attention_conv.base_kernel").offset, 2}, {&df2_tmp_, 0, 3}},
+                          {{&dc0, sizeof(dc0), 4}});
+        stream_->memory_barrier();
+        Df2GemmParams gq{B, N, N}, gkv{B, KV, N};
+        stream_->dispatch(p_df2_q8_gemm_, {(N + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "self_attn.q_proj.weight").offset, 0}, {&df2_tmp_, 0, 1}, {&df2_q_, 0, 2}},
+                          {{&gq, sizeof(gq), 3}});
+        stream_->dispatch(p_df2_q8_gemm_, {(KV + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "self_attn.k_proj.weight").offset, 0}, {&df2_tmp_, 0, 1}, {&df2_k_, 0, 2}},
+                          {{&gkv, sizeof(gkv), 3}});
+        stream_->dispatch(p_df2_q8_gemm_, {(KV + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "self_attn.v_proj.weight").offset, 0}, {&df2_tmp_, 0, 1}, {&df2_v_, 0, 2}},
+                          {{&gkv, sizeof(gkv), 3}});
+        stream_->memory_barrier();
+        Df2NormParams qnp{B * df2_n_head_, df2_head_dim_, df2_eps_};
+        Df2NormParams knp{B * df2_n_kv_, df2_head_dim_, df2_eps_};
+        stream_->dispatch(p_df2_rmsnorm_, {(qnp.rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                          {{&df2_q_, 0, 0}, {&buf_df2_, df2_map_.at(lp + "self_attn.q_norm.weight").offset, 1}, {&df2_q_, 0, 2}},
+                          {{&qnp, sizeof(qnp), 3}});
+        stream_->dispatch(p_df2_rmsnorm_, {(knp.rows + 3u) / 4u, 1, 1}, {128, 1, 1},
+                          {{&df2_k_, 0, 0}, {&buf_df2_, df2_map_.at(lp + "self_attn.k_norm.weight").offset, 1}, {&df2_k_, 0, 2}},
+                          {{&knp, sizeof(knp), 3}});
+        stream_->memory_barrier();
+        Df2RopeParams rpq{B, df2_n_head_, df2_head_dim_, pos0, df2_theta_};
+        Df2RopeParams rpk{B, df2_n_kv_, df2_head_dim_, pos0, df2_theta_};
+        stream_->dispatch(p_df2_rope_, {1, df2_n_head_, B}, {df2_head_dim_ / 2u, 1, 1}, {{&df2_q_, 0, 0}}, {{&rpq, sizeof(rpq), 1}});
+        stream_->dispatch(p_df2_rope_, {1, df2_n_kv_, B},   {df2_head_dim_ / 2u, 1, 1}, {{&df2_k_, 0, 0}}, {{&rpk, sizeof(rpk), 1}});
+        stream_->memory_barrier();
+        Df2RingParams rgp{B, pos0, df2_cap_, df2_n_kv_, df2_head_dim_};
+        stream_->dispatch(p_df2_ring_app_, {(B * KV + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_k_, 0, 0}, {&df2_v_, 0, 1}, {&df2_k_ring_[l], 0, 2}, {&df2_v_ring_[l], 0, 3}},
+                          {{&rgp, sizeof(rgp), 4}});
+        stream_->memory_barrier();
+        Df2AttnParams ap{B, pos0, 0u, df2_window_, df2_cap_, df2_n_head_, df2_n_kv_, df2_head_dim_,
+                         1.0f / std::sqrt(float(df2_head_dim_))};
+        stream_->dispatch(p_df2_attn_, {df2_n_head_, B, 1}, {128, 1, 1},
+                          {{&df2_q_, 0, 0}, {&df2_k_ring_[l], 0, 1}, {&df2_v_ring_[l], 0, 2}, {&df2_attn_, 0, 3}},
+                          {{&ap, sizeof(ap), 4}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_df2_q8_gemm_, {(N + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "self_attn.o_proj.weight").offset, 0}, {&df2_attn_, 0, 1}, {&df2_tmp_, 0, 2}},
+                          {{&gq, sizeof(gq), 3}});
+        stream_->memory_barrier();
+        DynConvParams dc1{B, N, df2_conv_group_, 512u, 256u, 2u * N, 1u};
+        stream_->dispatch(p_df2_dynconv_, {(B * N + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_tmp_, 0, 0}, {&df2_dyn_, 0, 1},
+                           {&buf_df2_, df2_map_.at(lp + "attention_conv.base_kernel").offset, 2}, {&df2_x_, 0, 3}},
+                          {{&dc1, sizeof(dc1), 4}});
+        stream_->memory_barrier();
+
+        // ---- MLP sublayer ----
+        stream_->dispatch(p_df2_rmsnorm_, {(B + 3u) / 4u, 1, 1}, {128, 1, 1},
+                          {{&df2_x_, 0, 0}, {&buf_df2_, df2_map_.at(lp + "post_attention_layernorm.weight").offset, 1}, {&df2_xn_, 0, 2}},
+                          {{&np, sizeof(np), 3}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_gemm_bf16_batch_, {(512u + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "mlp_conv.kernel_projection.weight").offset, 0},
+                           {&df2_xn_, 0, 1}, {&df2_dyn_, 0, 2}},
+                          {{&gconv, sizeof(gconv), 3}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_df2_dynconv_, {(B * N + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_xn_, 0, 0}, {&df2_dyn_, 0, 1},
+                           {&buf_df2_, df2_map_.at(lp + "mlp_conv.base_kernel").offset, 2}, {&df2_tmp_, 0, 3}},
+                          {{&dc0, sizeof(dc0), 4}});
+        stream_->memory_barrier();
+        Df2GemmParams gup{B, df2_ff_, N}, gdn{B, N, df2_ff_};
+        stream_->dispatch(p_df2_q8_gemm_, {(df2_ff_ + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "mlp.gate_proj.weight").offset, 0}, {&df2_tmp_, 0, 1}, {&df2_gate_, 0, 2}},
+                          {{&gup, sizeof(gup), 3}});
+        stream_->dispatch(p_df2_q8_gemm_, {(df2_ff_ + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "mlp.up_proj.weight").offset, 0}, {&df2_tmp_, 0, 1}, {&df2_up_, 0, 2}},
+                          {{&gup, sizeof(gup), 3}});
+        stream_->memory_barrier();
+        SwigluParams swp{B * df2_ff_};
+        stream_->dispatch(p_swiglu_, {((B * df2_ff_) / 4u + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_gate_, 0, 0}, {&df2_up_, 0, 1}, {&df2_h_, 0, 2}},
+                          {{&swp, sizeof(swp), 3}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_df2_q8_gemm_, {(N + 3u) / 4u, (B + 3u) / 4u, 1}, {128, 1, 1},
+                          {{&buf_df2_, df2_map_.at(lp + "mlp.down_proj.weight").offset, 0}, {&df2_h_, 0, 1}, {&df2_tmp_, 0, 2}},
+                          {{&gdn, sizeof(gdn), 3}});
+        stream_->memory_barrier();
+        stream_->dispatch(p_df2_dynconv_, {(B * N + 127u) / 128u, 1, 1}, {128, 1, 1},
+                          {{&df2_tmp_, 0, 0}, {&df2_dyn_, 0, 1},
+                           {&buf_df2_, df2_map_.at(lp + "mlp_conv.base_kernel").offset, 2}, {&df2_x_, 0, 3}},
+                          {{&dc1, sizeof(dc1), 4}});
+        stream_->memory_barrier();
+    }
+
+    // Final norm on rows 1..7 + target head_i8 scoring + candidate selector hidden projection
+    Df2NormParams fn_p{D1, N, df2_eps_};
+    stream_->dispatch(p_df2_rmsnorm_, {(D1 + 3u) / 4u, 1, 1}, {128, 1, 1},
+                      {{&df2_x_, size_t(N) * sizeof(float), 0},
+                       {&buf_df2_, df2_map_.at("norm.weight").offset, 1},
+                       {&df2_xn_, 0, 2}},
+                      {{&fn_p, sizeof(fn_p), 3}});
+    stream_->memory_barrier();
+    BatchGemmParams gsel{D1, df2_rank_, N};
+    stream_->dispatch(p_gemm_bf16_batch_, {(df2_rank_ + 3u) / 4u, (D1 + 3u) / 4u, 1}, {128, 1, 1},
+                      {{&buf_df2_, df2_map_.at("candidate_selector.hidden_projection.weight").offset, 0},
+                       {&df2_xn_, 0, 1}, {&df2_selh_, 0, 2}},
+                      {{&gsel, sizeof(gsel), 3}});
+    // Project rows 1..7 through target head_i8 via NAX INT8 GEMM (all 7 rows at once!)
+    QuantI8Params qp{D1, N};
+    stream_->dispatch(p_quant_i8_rows_, {D1, 1, 1}, {256, 1, 1},
+                      {{&df2_xn_, 0, 0}, {&pbuf_act_i8_, 0, 1}, {&pbuf_act_sc_, 0, 2}},
+                      {{&qp, sizeof(qp), 3}});
+    stream_->memory_barrier();
+    GemmNaxParams hgp{int32_t(D1), int32_t(cfg_.vocab_size), int32_t(N)};
+    stream_->dispatch(p_gemm_nax_i8_, {(cfg_.vocab_size + 63u) / 64u, (D1 + 63u) / 64u, 1}, {128, 1, 1},
+                      {{&pbuf_act_i8_, 0, 0},
+                       {&buf_head_i8_, 0, 1},
+                       {&pbuf_act_sc_, 0, 2},
+                       {&buf_head_i8_, head_scales_off_, 3},
+                       {&df2_logits_, 0, 4}},
+                      {{&hgp, sizeof(hgp), 5}});
+    stream_->commit_and_wait();
+
+    // Bilinear candidate path walk on CPU over top-16 candidates per position (7 x 16 x 256 = 28K ops, <50 us!)
+    const auto* logits = static_cast<const float*>(df2_logits_.host_ptr());
+    const auto* sel_h  = static_cast<const float*>(df2_selh_.host_ptr());
+    const auto* pred_cb = reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(buf_df2_.host_ptr()) + df2_map_.at("candidate_selector.predecessor_codebook").offset);
+    const auto* succ_cb = reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(buf_df2_.host_ptr()) + df2_map_.at("candidate_selector.successor_codebook").offset);
+
+    auto bf16_f = [](uint16_t b) noexcept -> float {
+        uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    int32_t prev_tok = anchor;
+    for (uint32_t p = 0; p < D1; ++p) {
+        const float* row = logits + size_t(p) * cfg_.vocab_size;
+        // Top-16 candidates from row
+        std::pair<float, int32_t> top[16];
+        for (int k = 0; k < 16; ++k) top[k] = {-1e30f, -1};
+        for (uint32_t v = 0; v < cfg_.vocab_size; ++v) {
+            const float val = row[v];
+            if (val > top[15].first) {
+                int k = 15;
+                while (k > 0 && val > top[k - 1].first) { top[k] = top[k - 1]; --k; }
+                top[k] = {val, int32_t(v)};
+            }
+        }
+        // Log-softmax over top-16 (exact invariance of argmax) + bilinear selector dot
+        const float mx = top[0].first;
+        double z = 0.0;
+        for (int k = 0; k < 16; ++k) z += std::exp(double(top[k].first - mx));
+        const float lse = mx + float(std::log(z));
+
+        const uint16_t* pr = pred_cb + size_t(prev_tok) * df2_rank_;
+        const float* hp = sel_h + size_t(p) * df2_rank_;
+        int32_t best_id = top[0].second;
+        float best_sc = -1e30f;
+        for (int k = 0; k < 16; ++k) {
+            const int32_t cid = top[k].second;
+            const uint16_t* sr = succ_cb + size_t(cid) * df2_rank_;
+            float dot = 0.0f;
+            for (uint32_t r = 0; r < df2_rank_; ++r) {
+                dot += bf16_f(pr[r]) * hp[r] * bf16_f(sr[r]);
+            }
+            const float sc = (top[k].first - lse) + dot;
+            if (sc > best_sc) { best_sc = sc; best_id = cid; }
+        }
+        out_drafts[p] = best_id;
+        prev_tok = best_id;
+    }
 }
 
 bool Qwen4MetalEngine::generate(const std::string& prompt,
@@ -1446,10 +1841,11 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
     uint64_t rng = sp.seed ? sp.seed
                            : uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
 
-    // Batched M5 NAX prefill in chunks of up to kMaxPrefillChunk (64) tokens (uses step() for T==1)
+    // Batched M5 NAX prefill in chunks of up to kMaxPrefillChunk (64) tokens
     const auto t_pre0 = std::chrono::steady_clock::now();
     const uint32_t n_prompt = uint32_t(tokens.size());
-    if (n_prompt == 1u) {
+    const bool spec_on = df2_loaded_ && use_speculative_ && (sp.temperature <= 0.0f) && (max_tokens >= 8u);
+    if (n_prompt == 1u && !spec_on) {
         step(tokens[0], -1, -1, 0, /*compute_logits=*/true);
     } else {
         uint32_t off = 0;
@@ -1458,10 +1854,11 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
             const int32_t p0 = (off >= 2) ? tokens[off - 2] : -1;
             const int32_t p1 = (off >= 1) ? tokens[off - 1] : -1;
             const bool is_last = (off + chunk == n_prompt);
-            if (chunk == 1u) {
+            if (chunk == 1u && !spec_on) {
                 step(tokens[off], p0, p1, off, is_last);
             } else {
                 prefill_chunk(tokens.data() + off, chunk, off, p0, p1, is_last);
+                if (spec_on) df2_commit_taps(chunk, off);
             }
             off += chunk;
         }
@@ -1477,41 +1874,88 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
     int32_t prev0 = (n_prompt >= 2) ? tokens[n_prompt - 2] : -1;
     int32_t prev1 = tokens.back();
 
-    for (uint32_t g = 0; g < max_tokens && pos < cfg_.max_seq; ++g) {
-        if (next_tok == cfg_.eos_token_id || next_tok == cfg_.ple_eos_token_id) {
+    auto emit_token = [&](int32_t tok) -> bool {
+        if (tok == cfg_.eos_token_id || tok == cfg_.ple_eos_token_id) {
             stats.finish_reason = "stop";
-            break;
+            return false;
         }
-        const std::string& piece = tok_.token_bytes(next_tok);
+        const std::string& piece = tok_.token_bytes(tok);
         output_text += piece;
         ++stats.gen_tokens;
-
-        // Check stop sequences
-        bool hit_stop = false;
         for (const auto& s : sp.stop) {
             if (!s.empty() && output_text.size() >= s.size() &&
                 output_text.compare(output_text.size() - s.size(), s.size(), s) == 0) {
                 output_text.resize(output_text.size() - s.size());
                 stats.finish_reason = "stop";
-                hit_stop = true;
-                break;
+                return false;
             }
         }
-        if (hit_stop) break;
-
-        if (on_token && !on_token(piece, next_tok)) {
+        if (on_token && !on_token(piece, tok)) {
             stats.finish_reason = "stop";
-            break;
+            return false;
         }
-        if (g + 1 == max_tokens) break;
+        return stats.gen_tokens < max_tokens;
+    };
 
-        const int32_t cur = next_tok;
-        step(cur, prev0, prev1, pos, /*compute_logits=*/true);
-        next_tok = sample_logits(static_cast<const float*>(buf_logits_.host_ptr()),
-                                 cfg_.vocab_size, sp, rng);
-        prev0 = prev1;
-        prev1 = cur;
-        ++pos;
+    if (!emit_token(next_tok)) {
+        stats.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+        return true;
+    }
+
+    if (spec_on) {
+        // Speculative DFlash2 block-8 loop (greedy exact verification)
+        while (stats.gen_tokens < max_tokens && pos + df2_block_ < cfg_.max_seq) {
+            int32_t drafts[7] = {};
+            df2_draft_block(next_tok, pos, drafts);
+
+            int32_t block[8];
+            block[0] = next_tok;
+            for (int j = 0; j < 7; ++j) block[1 + j] = drafts[j];
+            snapshot_recurrent_state();
+            prefill_chunk(block, 8u, pos, prev0, prev1, /*compute_last_logits=*/false, /*compute_all_logits=*/true);
+
+            const auto* lg = static_cast<const float*>(df2_logits_.host_ptr());
+            uint32_t accepted = 0;
+            int32_t bonus_tok = 0;
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const int32_t tgt = sample_logits(lg + size_t(j) * cfg_.vocab_size, cfg_.vocab_size, sp, rng);
+                if (j < 7u && tgt == drafts[j]) {
+                    ++accepted;
+                } else {
+                    bonus_tok = tgt;
+                    break;
+                }
+            }
+            ++stats.spec_rounds;
+            stats.spec_accepted += accepted;
+
+            const uint32_t keep = 1u + accepted;
+            if (keep < 8u) {
+                restore_recurrent_state();
+                prefill_chunk(block, keep, pos, prev0, prev1, /*compute_last_logits=*/false, /*compute_all_logits=*/false);
+            }
+            df2_commit_taps(keep, pos);
+            bool cont = true;
+            for (uint32_t j = 0; j < accepted && cont; ++j) cont = emit_token(drafts[j]);
+            if (cont) cont = emit_token(bonus_tok);
+
+            prev0 = (keep >= 2u) ? block[keep - 2u] : prev1;
+            prev1 = block[keep - 1u];
+            pos  += keep;
+            next_tok = bonus_tok;
+            if (!cont) break;
+        }
+    } else {
+        while (stats.gen_tokens < max_tokens && pos < cfg_.max_seq) {
+            const int32_t cur = next_tok;
+            step(cur, prev0, prev1, pos, /*compute_logits=*/true);
+            next_tok = sample_logits(static_cast<const float*>(buf_logits_.host_ptr()),
+                                     cfg_.vocab_size, sp, rng);
+            prev0 = prev1;
+            prev1 = cur;
+            ++pos;
+            if (!emit_token(next_tok)) break;
+        }
     }
     stats.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     return true;

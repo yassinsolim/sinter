@@ -79,10 +79,11 @@ struct Qwen4MetalStats {
     double decode_s = 0.0;
     uint32_t prompt_tokens = 0;
     uint32_t gen_tokens = 0;
+    uint32_t spec_rounds = 0;
+    uint32_t spec_accepted = 0;
     uint64_t gpu_allocated_bytes = 0;
     std::string finish_reason = "stop";
 };
-
 class Qwen4MetalEngine {
 public:
     Qwen4MetalEngine() = default;
@@ -105,8 +106,12 @@ public:
 
     /// Batched M5 NAX prefill for a contiguous chunk of T tokens (1 <= T <= kMaxPrefillChunk) at [pos0..pos0+T-1].
     void prefill_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0,
-                       int32_t prev0_init, int32_t prev1_init, bool compute_last_logits);
+                       int32_t prev0_init, int32_t prev1_init, bool compute_last_logits,
+                       bool compute_all_logits = false);
 
+    /// Enable/disable DFlash2 speculative decoding (loaded automatically when pack contains `dflash2`).
+    bool has_dflash2() const noexcept { return df2_loaded_; }
+    void set_speculative(bool on) noexcept { use_speculative_ = on; }
     /// Generate up to max_tokens from a UTF-8 prompt string (supports NAX batched prefill, sampling, and live streaming).
     bool generate(const std::string& prompt,
                   uint32_t max_tokens,
@@ -190,8 +195,8 @@ private:
     MetalPipeline p_gdn_conv_b_, p_gdn_ab_b_, p_gdn_rec_b_;
     MetalPipeline p_qsa_split_b_, p_qsa_idx_app_b_, p_kv_app_fp4_b_, p_qsa_prefill_fp4_;
     MetalPipeline p_moe_router_b_, p_moe_combine_b_, p_ple_gate_b_, p_ple_norm_conv_b_;
-
-    // Weight sections in UMA MetalBuffers
+    // DFlash2 drafter pipelines
+    MetalPipeline p_df2_q8_gemm_, p_df2_rmsnorm_, p_df2_rope_, p_df2_dynconv_, p_df2_ring_app_, p_df2_attn_, p_df2_copy_tap_;
     MetalBuffer buf_dense_;      // 124 MiB
     MetalBuffer buf_dense_i8_;   // 1355 MiB
     MetalBuffer buf_hc_fp8_;     // 337 MiB
@@ -246,6 +251,32 @@ private:
     MetalBuffer pbuf_sh_gate_, pbuf_sh_up_, pbuf_sh_h_, pbuf_sh_out_, pbuf_sh_scalar_;
     MetalBuffer pbuf_b_xprep_, pbuf_b_yinner_, pbuf_b_hprep_, pbuf_b_dinner_, pbuf_exp_parts_;
     MetalBuffer pbuf_ple_emb_, pbuf_ple_key_, pbuf_ple_val_, pbuf_ple_gate_;
+
+    // DFlash2 5-layer speculative drafter (block=8, targets=[19,23,27,31,35], 524 MiB)
+    struct Df2Tensor { uint64_t offset = 0; uint64_t bytes = 0; uint32_t rows = 0; uint32_t cols = 0; };
+    bool df2_loaded_ = false;
+    bool use_speculative_ = false;
+    uint32_t df2_layers_ = 5, df2_block_ = 8, df2_window_ = 2048, df2_cap_ = 2112;
+    uint32_t df2_n_head_ = 16, df2_n_kv_ = 2, df2_head_dim_ = 128, df2_ff_ = 6144;
+    uint32_t df2_conv_group_ = 16, df2_rank_ = 256, df2_top_k_ = 16;
+    int32_t  df2_mask_id_ = 248077;
+    float    df2_theta_ = 10000000.0f, df2_eps_ = 1e-6f;
+    uint32_t df2_targets_[5] = {19, 23, 27, 31, 35};
+    std::unordered_map<std::string, Df2Tensor> df2_map_;
+    MetalBuffer buf_df2_;                           // 524 MiB DFlash2 weights
+    std::vector<MetalBuffer> df2_k_ring_, df2_v_ring_; // 5 layers x [2112, 2, 128] f16
+    MetalBuffer df2_taps_;                          // [kMaxPrefillChunk, 5 * 2048] f32
+    MetalBuffer df2_ctx_, df2_x_, df2_xn_, df2_dyn_, df2_tmp_;
+    MetalBuffer df2_q_, df2_k_, df2_v_, df2_attn_, df2_gate_, df2_up_, df2_h_, df2_selh_;
+    MetalBuffer df2_logits_;                        // [8, vocab_size] f32
+    std::vector<uint8_t> snap_gdn_state_;
+    std::vector<uint8_t> snap_gdn_conv_;
+    std::vector<uint8_t> snap_ple_hist_;
+
+    void df2_commit_taps(uint32_t T, uint32_t pos0);
+    void df2_draft_block(int32_t anchor, uint32_t pos0, int32_t out_drafts[7]);
+    void snapshot_recurrent_state();
+    void restore_recurrent_state();
 };
 
 }  // namespace basalt::metal

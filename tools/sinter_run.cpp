@@ -38,9 +38,15 @@ int main(int argc, char** argv) {
     const double dec_tps = (stats.decode_s > 0.0 && stats.gen_tokens > 1)
                                ? (double(stats.gen_tokens - 1) / stats.decode_s)
                                : 0.0;
-    std::printf("\n\n[Stats] prompt=%u tok (%.2fs, %.1f tok/s) | decode=%u tok (%.2fs, %.1f tok/s) | GPU=%.2f GiB\n",
+    std::printf("\n\n[Stats] prompt=%u tok (%.2fs, %.1f tok/s) | decode=%u tok (%.2fs, %.1f tok/s) | GPU=%.2f GiB",
                 stats.prompt_tokens, stats.prefill_s, pre_tps,
                 stats.gen_tokens, stats.decode_s, dec_tps,
                 double(stats.gpu_allocated_bytes) / (1024.0 * 1024.0 * 1024.0));
+    if (stats.spec_rounds > 0) {
+        std::printf(" | DFlash2: %u rounds, %.2f avg accept (+1 bonus = %.2f tok/round)",
+                    stats.spec_rounds, double(stats.spec_accepted) / stats.spec_rounds,
+                    1.0 + double(stats.spec_accepted) / stats.spec_rounds);
+    }
+    std::printf("\n");
     return 0;
 }
