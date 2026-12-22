@@ -7,9 +7,26 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+
+namespace {
+
+// The largest buffer stb may grow during the decode on this thread. It grows only a PNG's compressed and inflated data,
+// and by itself it follows the compressed data up to 4 GB whatever size the header states.
+thread_local size_t t_grow_limit = 0;
+
+void* grow(void* p, size_t bytes) {
+    return bytes > t_grow_limit ? nullptr : std::realloc(p, bytes);
+}
+
+}  // namespace
+
+#define STBI_MALLOC(bytes) std::malloc(bytes)
+#define STBI_FREE(p) std::free(p)
+#define STBI_REALLOC_SIZED(p, old_bytes, bytes) grow(p, bytes)
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -39,7 +56,13 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     }
     if (alpha) alpha->clear();
     const bool keep = alpha && (c == 2 || c == 4);   // grey or colour with an alpha channel (or a transparent colour)
-    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3);
+    // Twice each buffer's largest use, since stb doubles them: the file's bytes, and rows of 16-bit samples with their
+    // filter bytes (an interlaced image has up to two rows of them for each of its own, plus seven short passes).
+    const size_t rows = ((size_t) w * c * 2 + 2) * ((size_t) h + 7);
+    t_grow_limit = 2 * std::max({(size_t) n, rows, (size_t) 4096});
+    const std::unique_ptr<uint8_t, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3), &stbi_image_free);
+    const uint8_t* px = pixels.get();
     if (!px) {
         err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
         return false;
@@ -59,7 +82,6 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     } else {
         out.rgb.assign(px, px + (size_t) w * h * 3);
     }
-    stbi_image_free(px);
     return true;
 }
 
