@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 
 namespace basalt::model {
 
@@ -76,8 +79,14 @@ bool read_gpu_trace(const std::string& path, GpuTrace& t, std::string& err) {
     }
     char magic[8];
     int64_t head[2];
-    bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, kMagic, 8) == 0 && std::fread(head, sizeof head[0], 2, f) == 2 &&
+    std::error_code ec;
+    const uint64_t bytes = std::filesystem::file_size(path, ec);
+    bool ok = !ec && std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, kMagic, 8) == 0 && std::fread(head, sizeof head[0], 2, f) == 2 &&
               head[0] > 0 && head[1] >= 0 && head[1] < (1 << 20);
+    if (ok) {   // the header's sizes must fit in the file: nothing is allocated for rows it does not hold
+        const uint64_t values = (bytes - sizeof magic - sizeof head) / sizeof(float), steps = (uint64_t) head[1];
+        ok = steps == 0 || (uint64_t) head[0] <= values / steps;
+    }
     if (ok) {
         t.n_vocab = head[0];
         t.tokens.resize((size_t) head[1]);
