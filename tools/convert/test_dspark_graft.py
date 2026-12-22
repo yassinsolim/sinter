@@ -149,6 +149,28 @@ class GraftTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("already carries a DSpark drafter", r.stderr)
 
+    def test_refuses_a_tensor_shorter_than_its_shape(self):
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            cfg = config()
+            (td / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            mtp = td / "mtp.safetensors"
+            write_safetensors(mtp, cfg)
+            raw = mtp.read_bytes()
+            n = struct.unpack_from("<Q", raw)[0]
+            head = json.loads(raw[8:8 + n])
+            lo, hi = head["layers.0.self_attn.q_proj.weight"]["data_offsets"]
+            head["layers.0.self_attn.q_proj.weight"]["data_offsets"] = [lo, (lo + hi) // 2]
+            h = json.dumps(head).encode("utf-8")
+            mtp.write_bytes(struct.pack("<Q", len(h)) + h + raw[8 + n:])
+            pack = td / "model.basalt"
+            before = write_pack(pack)
+            r = subprocess.run([sys.executable, str(TOOL), "--mtp", str(mtp), "--config", str(td / "config.json"),
+                                "--into", str(pack), "--undo-dir", str(td / "undo")], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("q_proj.weight has 64 bytes, expected 128", r.stderr)
+            self.assertEqual(pack.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

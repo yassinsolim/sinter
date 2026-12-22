@@ -44,7 +44,9 @@ class Rope(unittest.TestCase):
 
     def test_refused(self):
         for cfg in ({}, {"rope_parameters": {"rope_theta": 1e6, "rope_type": "yarn"}},
-                    {"rope_theta": 1e4, "partial_rotary_factor": 0.5}):
+                    {"rope_theta": 1e4, "partial_rotary_factor": 0.5},
+                    {"rope_parameters": {"rope_theta": 1e4, "partial_rotary_factor": 0.5}},
+                    {"rope_theta": 1e4, "rope_scaling": {"type": "yarn", "factor": 4.0}}):
             with self.assertRaises(SystemExit):
                 D.rope_theta(cfg)
 

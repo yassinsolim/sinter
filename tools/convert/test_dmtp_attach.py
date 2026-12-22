@@ -157,6 +157,7 @@ class DmtpAttachTest(unittest.TestCase):
             (changed("is_causal", value=True), "bidirectional"),
             (changed("partial_rotary_factor", value=0.5), "partial_rotary_factor"),
             (changed("rope_scaling", value={"rope_type": "yarn"}), "plain partial RoPE"),
+            (changed("rope_scaling", value={"type": "yarn"}), "plain partial RoPE"),
             (changed("attention_bias", value=True), "biases or sinks"),
             (changed("hidden_act", value="gelu"), "SiLU"),
             (changed("dflash_config", "mask_mode", value="all"), "mask_mode"),
