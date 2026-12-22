@@ -291,6 +291,7 @@ int main(int argc, char** argv) {
             {"ernie55.attention.indexer.key_length", "64", "attention.indexer.key_length"},
             {"ernie55.expert_count", "256", "expert_count"},
             {"ernie55.attention.compress_ratios", "[128, 64]", "non-uniform HCA compress_ratios"},
+            {"ernie55.first_k_dense_replace", "2", "unsupported ernie55 geometry"},
         };
         for (const BadDim& bd : bad_dims) {
             auto kv_bad = base_kv();
