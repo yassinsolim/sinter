@@ -20,7 +20,8 @@ from convert_job import Job, die, source_record  # noqa: E402
 
 
 def check_dspark(path: Path) -> None:
-    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
+    """Stops on what the engine's drafter cannot read: another architecture, a file cut short, or dense tensors no decode
+    kernel reads."""
     from gguf_reader import GGUFFile
     if not path.is_file():
         die(f"missing input: {path}")
@@ -30,7 +31,11 @@ def check_dspark(path: Path) -> None:
         die(f"{path}: {e}")
     if g.metadata.get("general.architecture") != "dflash":
         die(f"{path} is not a DSpark (dflash) drafter GGUF")
+    size = path.stat().st_size
     for t in g.tensors:
+        end = g.data_start + t.offset + (t.expected_bytes() or 0)
+        if end > size:
+            die(f"{path}: truncated, {t.name} ends at byte {end} but the file has {size}")
         if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
             die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
 
@@ -270,6 +275,8 @@ def splice_ple(a) -> None:
     rec = [c for c in (meta.get("conversions") or {}).get("tensors") or [] if c.get("name") == name]
     if len(rec) != 1:
         die(f"{src}: meta.conversions has {len(rec)} records of {name}")
+    if [ple.dim, ple.rows] != [int(d) for d in t["shape"]]:
+        die(f"{a.checkpoint}: its n-gram table is {ple.rows} rows of {ple.dim}, {src}'s is {t['shape'][1]} of {t['shape'][0]}")
     g_off, g_size = base.section("gguf")
     order = sorted(tens, key=lambda n: tens[n]["offset"])
     partial, w = S.stage_pack(out)

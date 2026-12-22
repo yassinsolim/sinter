@@ -201,6 +201,7 @@ struct TierExperts::Impl {
         const int n = log_rows * k;
         tier->begin_token(log_rows);
         int32_t uniq[kMoePairs];
+        bool read = false;
         for (int l = 0; l < n_layers; ++l) {
             const int32_t* ids = h_log + (size_t) l * kMoePairs;
             int nu = 0;
@@ -215,8 +216,17 @@ struct TierExperts::Impl {
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq, nu, lk, err)) return false;
             tier->promote(l, lk);
+            read = read || std::find(lk.reading, lk.reading + nu, true) != lk.reading + nu;
         }
         log_rows = 0;
+        if (!read) return true;
+        // an expert read from the file took another's RAM place: the read lands and the host's pointers follow the places
+        if (!tier->await_reads(err)) return false;
+        for (int l = 0; l < n_layers; ++l) {
+            const size_t base = (size_t) l * n_expert;
+            for (int e = 0; e < n_expert; ++e)
+                if (!on_card[base + e]) blob[base + e] = tier->host_blob(l, e);
+        }
         return true;
     }
 };

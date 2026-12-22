@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -217,6 +218,25 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
                 with self.assertRaises(ConvertError) as got:
                     G._nvfp4_row_bytes(cols)
                 self.assertIn("divisible by 64", str(got.exception))
+
+    def test_a_shard_cut_short_is_refused(self):
+        shard = "model00001-of-00001.safetensors"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / shard).write_bytes((self.ck / shard).read_bytes()[:-1])
+            with self.assertRaisesRegex(ConvertError, "truncated"):
+                G._index_safetensors(Path(tmp), {shard})
+
+    def test_a_damaged_base_section_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, out = Path(tmp) / "base.basalt", Path(tmp) / "out.basalt"
+            raw = bytearray(self.base.read_bytes())
+            raw[self.pack.section("gguf")[0]] ^= 1
+            base.write_bytes(raw)
+            args = types.SimpleNamespace(out=str(out), sections_from=str(base), checkpoint=str(self.ck), force=False,
+                                         workers=1, name=None)
+            with self.assertRaisesRegex(ConvertError, "gguf.*SHA-256"):
+                G.build(args, convert.Job, convert.source_record)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["base.basalt"])
 
 
 if __name__ == "__main__":

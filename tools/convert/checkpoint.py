@@ -190,11 +190,11 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
     ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
     pes = [f"model.language_model.layers.{l}.ple.ple_embedding." for l in ple_layers]   # one n-gram table per PLE layer
     kv = {"general.architecture": spec.arch, "general.type": "model"}
-    if "top_k" in gen:
+    if gen.get("top_k") is not None:
         kv["general.sampling.top_k"] = int(gen["top_k"])
-    if "top_p" in gen:
+    if gen.get("top_p") is not None:
         kv["general.sampling.top_p"] = f32(gen["top_p"])
-    if "temperature" in gen:
+    if gen.get("temperature") is not None:
         kv["general.sampling.temp"] = f32(gen["temperature"])
     if name:
         kv["general.name"] = name

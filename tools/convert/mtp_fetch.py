@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -154,23 +155,35 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def index_commit():
+    """The commit REPO's index is served from (Hugging Face's X-Repo-Commit), or None when the server does not say."""
+    req = urllib.request.Request(REPO + "model.safetensors.index.json", method="HEAD", headers={"User-Agent": "mtp-fetch"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.headers.get("X-Repo-Commit")
+
+
 def resolve_repo():
     """REPO, or the repository's current files when the pinned revision is gone from it (a 404 on its index).
-    A repository or revision asked for on the command line has no fallback: its 404 is an error."""
+    A repository or revision asked for on the command line has no fallback: its 404 is an error.
+    A branch becomes the commit it names now, so a push during the fetch cannot mix two checkpoints' tensors, and
+    files fetched from an earlier commit are not kept as this one's."""
     global REPO
     try:
-        req = urllib.request.Request(REPO + "model.safetensors.index.json", method="HEAD",
-                                     headers={"User-Agent": "mtp-fetch"})
-        urllib.request.urlopen(req, timeout=120).close()
-    except urllib.error.HTTPError as e:
-        if e.code == 404 and ASKED:
-            sys.exit("%s: no checkpoint index there (HTTP 404); check --repo and --revision" % REPO)
-        if e.code == 404 and "/resolve/main/" not in REPO:
+        try:
+            commit = index_commit()
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and ASKED:
+                sys.exit("%s: no checkpoint index there (HTTP 404); check --repo and --revision" % REPO)
+            if e.code != 404 or "/resolve/main/" in REPO:
+                raise
             print("the checkpoint's pinned revision %s is gone: reading its current files (main)" % REVISION,
                   file=sys.stderr)
             REPO = REPO.replace("/resolve/%s/" % REVISION, "/resolve/main/")
+            commit = index_commit()
     except OSError:
-        pass                                        # get() retries and reports it
+        return REPO                                 # get() retries and reports it
+    if re.fullmatch("[0-9a-f]{40}", commit or ""):
+        REPO = REPO.rpartition("/resolve/")[0] + "/resolve/%s/" % commit
     return REPO
 
 

@@ -19,7 +19,7 @@ import arch as A  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 from convert_job import (Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices, mtp_lost_note,  # noqa: E402
                          source_record)
 
@@ -103,6 +103,10 @@ def from_checkpoint(a) -> None:
         ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
+        for k, ple in enumerate(ples):
+            need = sum(Q4.Spec.from_text_config(ck.text).ple_head_vocab(k)[0])
+            if ple.rows < need:
+                die(f"{a.checkpoint}: n-gram table {k} has {ple.rows} rows, its hash heads address {need}: a shard is missing")
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:
@@ -353,7 +357,6 @@ def from_exl3(a) -> None:
     import checkpoint as C
     import exl3_checkpoint as E
     out, src = Path(a.out), Path(a.sections_from)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
@@ -411,9 +414,7 @@ def from_exl3(a) -> None:
     mtp_lost = mtp_lost_matrices(base, base_meta)
     if mtp_lost:
         print(mtp_lost_note(src.name), flush=True)
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     replaced = ("experts", "experts.layout", "meta", "dense", "dense.index", "gguf", "hc8") + EXL3_DROPPED_SECTIONS
     if mtp_lost:
@@ -507,7 +508,7 @@ def from_exl3(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
@@ -544,6 +545,8 @@ def requant_dense(a) -> None:
                 if name != "gguf":
                     off, size = base.section(name)
                     job.file(name, src, off, size)
+                    if w.entries[-1][3] != base.sections[name][2]:
+                        die(f"section {name}: the copy's SHA-256 differs from {src}'s")
                     continue
                 t = time.time()
                 parts, sizes = [], {}

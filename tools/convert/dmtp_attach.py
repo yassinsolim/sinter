@@ -102,7 +102,8 @@ def dmtp_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -
         die("the engine runs the drafter's attention bidirectional over the block (is_causal false)")
     if float(cfg.get("partial_rotary_factor", 1.0)) != ROTARY_FACTOR:
         die(f"config.partial_rotary_factor is {cfg.get('partial_rotary_factor')}; the engine runs {ROTARY_FACTOR}")
-    if (cfg.get("rope_scaling") or {}).get("rope_type", "default") != "default":
+    rope = cfg.get("rope_scaling") or {}
+    if rope.get("rope_type", rope.get("type", "default")) != "default":
         die("the engine runs plain partial RoPE")
     for k in ("final_logit_softcapping", "projector_type", "attention_value_scale"):
         if dc.get(k) is not None:

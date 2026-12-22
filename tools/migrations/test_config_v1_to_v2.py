@@ -26,6 +26,16 @@ class Migration(unittest.TestCase):
             code = migrate.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
+    def test_printed_text_survives_any_locale_encoding(self):
+        old = {**OLD, "server": {**OLD["server"], "alias": "Modèle"}}
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "old.json", Path(d) / "new.json"
+            src.write_text(json.dumps(old), encoding="utf-8")
+            _, printed, _ = self.run_it(str(src))
+            self.run_it(str(src), "-o", str(dst))
+            self.assertEqual(json.loads(printed.encode("ascii")), json.loads(dst.read_text(encoding="utf-8")))
+            self.assertEqual(json.loads(printed)["models"][0]["alias"], "Modèle")
+
     def test_the_shape(self):
         self.assertEqual(migrate.migrated(OLD), {
             "version": 2,

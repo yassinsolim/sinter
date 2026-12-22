@@ -116,6 +116,9 @@ class Plan:
         self.tensors: dict[str, Tensor] = {}
         P = TEXT
         self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
+        shape = self._src(ck, P + "embed_tokens.weight", None, ("BF16",))   # the tied head is rounded from BF16 rows
+        if shape != [self.n_vocab, self.h]:
+            raise S.ConvertError(f"{P}embed_tokens.weight has shape {shape}, expected {[self.n_vocab, self.h]}")
         self.tensors["output.weight"] = Tensor("output.weight", "F8_E4M3", P + "embed_tokens.weight", "rows",
                                                [self.h, self.n_vocab])
         self.tensors["output.scale"] = Tensor("output.scale", "F32", P + "embed_tokens.weight", "row_scales",
@@ -662,11 +665,11 @@ def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -
         raise S.ConvertError("config.json: no final_logit_softcapping")
     kinds = tc["layer_types"]
     kv = {"general.architecture": ARCH, "general.type": "model"}
-    if "top_k" in gen:
+    if gen.get("top_k") is not None:
         kv["general.sampling.top_k"] = int(gen["top_k"])
-    if "top_p" in gen:
+    if gen.get("top_p") is not None:
         kv["general.sampling.top_p"] = C.f32(gen["top_p"])
-    if "temperature" in gen:
+    if gen.get("temperature") is not None:
         kv["general.sampling.temp"] = C.f32(gen["temperature"])
     if name:
         kv["general.name"] = name

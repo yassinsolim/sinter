@@ -255,6 +255,13 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(meta["dspark"], {"section": "dspark/gguf", "bytes": d.stat().st_size, "architecture": "dflash"})
         self.assertIn("dspark.gguf", [x["path"] for x in meta["sources"]])
 
+    def test_a_dspark_cut_short_is_refused(self):
+        d = self.drafter()
+        d.write_bytes(d.read_bytes()[:-65])
+        with self.assertRaisesRegex(SystemExit, "truncated"):
+            convert.convert(self.args(dspark=str(d)))
+        self.assertFalse((self.t / "out.basalt").exists())
+
     def test_no_dspark_means_no_section_and_no_meta(self):
         convert.convert(self.args())
         m = ModelFile(str(self.t / "out.basalt"))

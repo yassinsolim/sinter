@@ -85,6 +85,32 @@ std::vector<uint8_t> one_pixel() {
     return png(1, 1, idat);
 }
 
+/// A 1x1 PNG whose IDAT inflates to `bytes` zeros: one fixed-Huffman block of a literal and distance-1 matches.
+std::vector<uint8_t> inflating_pixel(size_t bytes) {
+    std::vector<uint8_t> idat = {0x78, 0x01};
+    uint32_t held = 0;
+    int n_held = 0;
+    auto bit = [&](uint32_t b) {
+        held |= b << n_held;
+        if (++n_held == 8) {
+            idat.push_back((uint8_t) held);
+            held = 0;
+            n_held = 0;
+        }
+    };
+    auto code = [&](uint32_t v, int bits) { while (bits-- > 0) bit((v >> bits) & 1u); };   // Huffman codes go high bit first
+    code(0b110, 3);                  // the last block, fixed Huffman codes
+    code(0b00110000, 8);             // literal 0
+    for (size_t done = 1; done < bytes; done += 258) {
+        code(0b11000101, 8);         // length 258
+        code(0, 5);                  // distance 1
+    }
+    code(0, 7);                      // end of block
+    while (n_held != 0) bit(0);
+    idat.insert(idat.end(), 4, 0);   // an adler32 the decoder does not check
+    return png(1, 1, idat);
+}
+
 int failures = 0;
 
 void check(bool ok, const char* what) {
@@ -120,6 +146,13 @@ int main() {
     check(img.w == 1 && img.h == 1 && img.rgb.size() == 3 && img.rgb[0] == 255 && img.rgb[1] == 0,
           "the decoded pixels are the image's");
     check(err.empty(), "a decoded image has no error");
+
+    // The pixel budget holds for the compressed data too: a 1x1 header does not let its IDAT inflate without limit.
+    const std::vector<uint8_t> bomb = inflating_pixel((size_t) 32 << 20);
+    err.clear();
+    check(!decode_image(bomb.data(), bomb.size(), img, err), "image data far past the header's size is refused");
+    check(!err.empty(), "the refusal has a reason");
+    std::printf("inflating: %zu bytes, %s\n", bomb.size(), err.c_str());
 
     // Malformed GGUF projector files must be refused cleanly (no div-by-zero, wraparound OOB, or stack overflow).
     auto write_gguf = [](const std::string& path, const std::vector<uint8_t>& data) {

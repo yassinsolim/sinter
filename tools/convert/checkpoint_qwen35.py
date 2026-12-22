@@ -494,11 +494,11 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
     rope = tc.get("rope_parameters", {})
     head = int(tc["head_dim"])
     kv = {"general.architecture": arch, "general.type": "model"}
-    if "top_k" in gen:
+    if gen.get("top_k") is not None:
         kv["general.sampling.top_k"] = int(gen["top_k"])
-    if "top_p" in gen:
+    if gen.get("top_p") is not None:
         kv["general.sampling.top_p"] = C.f32(gen["top_p"])
-    if "temperature" in gen:
+    if gen.get("temperature") is not None:
         kv["general.sampling.temp"] = C.f32(gen["temperature"])
     if name:
         kv["general.name"] = name
@@ -701,6 +701,8 @@ class Drafter:
             if k == "fc.weight":   # one [H][H] block per target layer, so the features project as each layer ends
                 if shape != [H, H * len(dc["target_layer_ids"])]:
                     raise S.ConvertError(f"{self.dir}: fc.weight is {shape}")
+                if dt != "BF16":
+                    raise S.ConvertError(f"{k} is {dt}, expected BF16")
                 for j in range(len(dc["target_layer_ids"])):
                     name = f"dflash.fc.{j}.weight"
                     self.tensors[name] = Tensor(name, "Q8", k, "id", [H, H])
