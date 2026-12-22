@@ -219,6 +219,12 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
                     G._nvfp4_row_bytes(cols)
                 self.assertIn("divisible by 64", str(got.exception))
 
+    def test_a_shard_cut_short_is_refused(self):
+        shard = "model00001-of-00001.safetensors"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / shard).write_bytes((self.ck / shard).read_bytes()[:-1])
+            with self.assertRaisesRegex(ConvertError, "truncated"):
+                G._index_safetensors(Path(tmp), {shard})
 
     def test_a_damaged_base_section_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

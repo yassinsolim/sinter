@@ -257,6 +257,14 @@ class Bf16ExpertsTest(unittest.TestCase):
         tail = np.frombuffer(per[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
         self.assertEqual(tail[1], s2)
 
+    def test_expert_stats_that_are_no_archive_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "stats.npz"
+            np.savez(p, x2_0=np.ones((2, 4)))
+            p.write_bytes(p.read_bytes()[:100])
+            with self.assertRaisesRegex(S.ConvertError, "--expert-stats"):
+                C.expert_stats(str(p), 1, 2, 4, 4)
+
     def test_expert_stats_weigh_each_column(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -691,9 +699,9 @@ class Fp8PleTableRecordTest(unittest.TestCase):
         dim, rows = 128, 4
         stem = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         scale = np.array([0.5], np.float32)
+        raw = {"BF16": bf16(scale), "F16": scale.astype("<f2"), "F32": scale}[scale_dtype].tobytes()
         tens = {stem + "shard_0.weight": ("F8_E4M3", (rows, dim), np.full((rows, dim), 0x38, np.uint8).tobytes()),
-                stem + "weight_scale": (scale_dtype, (1,),
-                                        bf16(scale).tobytes() if scale_dtype == "BF16" else scale.tobytes())}
+                stem + "weight_scale": (scale_dtype, (1,), raw)}
         write_safetensors(d / "model-00001-of-00001.safetensors", tens)
         return S.PleFp8([d / "model-00001-of-00001.safetensors"], quant=quant, dim=dim)
 

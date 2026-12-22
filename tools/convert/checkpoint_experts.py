@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import zipfile
 
 import numpy as np
 
@@ -276,7 +277,7 @@ def expert_stats(path: str, n_layers: int, n_expert: int, hidden: int, ff: int):
     (with STATS_PRIOR tokens of the layer's)."""
     try:
         z = np.load(path)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, zipfile.BadZipFile) as err:
         raise S.ConvertError(f"--expert-stats {path}: {err}")
     full, own = "cx_0" in z, "hh_0" in z
     out = ([], [], [] if full else None, [] if own else None)
