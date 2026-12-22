@@ -97,9 +97,10 @@ class ServiceRaw:
                         self.ensure_loaded()
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                  started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
-                                  slot=None, reused=None, thread=threading.get_ident(), api="completions",
-                                  model=self.model)
+                                  started=time.time(), first_token=None, tool=None, tail="", path=path,
+                                  prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
+                                  window_tokens=None, max_tokens=max_new, slot=None, reused=None,
+                                  thread=threading.get_ident(), api="completions", model=self.model)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
