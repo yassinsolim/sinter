@@ -397,6 +397,10 @@ int main() {
         expect(fit_context(94208, room - (256ull << 20), 1024, pool_at) < fits, "charge: less room, less context");
         expect(fit_context(94208, 0, 1024, pool_at) == 0, "charge: no room, no context");
         expect(fit_context(94208, room + (64ull << 20), 1024, pool_at) == 94208, "charge: room for the asked context");
+        const auto room_for = [&](int64_t positions) { return pool_at(positions) + vmm_margin(pool_at(positions)); };
+        expect(fit_context(100000, room_for(99328), 1024, pool_at) == 99328, "charge: off the grid, the last point below");
+        expect(fit_context(1536, room_for(1024), 1024, pool_at) == 1024, "charge: off the grid, the only point below");
+        expect(fit_context(1000, room_for(999), 1024, pool_at) == 0, "charge: less than one grid step, no context");
     }
     {   // the counted room a grow keeps, and an image lend's clamp
         const uint64_t M = kPlanMiB, batch = 128 * kBatchGraphMiB * M;   // a batch's graphs at their handle cap
