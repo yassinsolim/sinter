@@ -541,6 +541,8 @@ def requant_dense(a) -> None:
                 if name != "gguf":
                     off, size = base.section(name)
                     job.file(name, src, off, size)
+                    if w.entries[-1][3] != base.sections[name][2]:
+                        die(f"section {name}: the copy's SHA-256 differs from {src}'s")
                     continue
                 t = time.time()
                 parts, sizes = [], {}

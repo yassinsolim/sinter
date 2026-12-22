@@ -152,6 +152,8 @@ def build(a, Job, source_record) -> None:
             if name in ("experts", "experts.layout", "meta"):
                 continue
             job.file(name, str(src), *base.section(name))
+            if w.entries[-1][3] != base.sections[name][2]:
+                raise S.ConvertError(f"section {name}: the copy's SHA-256 differs from {src}'s")
 
         with multiprocessing.Pool(workers) as pool:
             def expert_chunks():
