@@ -300,7 +300,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const Json* off = t.get("offset");
+        if (!off || !off->is_number() || off->neg) {
+            err = path + ": tensor " + name + " has no offset";
+            return false;
+        }
+        r.offset = sec->offset + off->u64();
         p.tensors.emplace(name, std::move(r));
     }
 
