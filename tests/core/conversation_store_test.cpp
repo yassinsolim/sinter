@@ -11,7 +11,8 @@
 // and the budget does not count what a read still holds open; one that fails before its entry is indexed leaves the
 // copy it would replace. A match reads the entry it matched or none, and one touched is evicted last. A read buffer
 // that could not be allocated is allocated again by the next read, and the conversation stays. A write asked from
-// within a write on the same thread is refused instead of waiting for itself.
+// within a write on the same thread is refused instead of waiting for itself. Files that cannot be opened, a thread that
+// cannot be started and an allocation that fails on the writer's thread lose no stored conversation.
 #include "conversation_store_fixture.hpp"
 
 using namespace conversation_store_test;
@@ -343,6 +344,7 @@ int main() {
     cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);
     index_before_name(dir + "-index", id);
+    queued_write_without_memory(dir + "-memory", id);
     stale_match(dir + "-stale", id);
     touched_evicted_last(dir + "-touched", id);
     written_within_budget(dir + "-budget", id);
@@ -352,6 +354,8 @@ int main() {
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);
+    files_that_cannot_be_opened(dir + "-unopened", id);
+    read_without_threads(dir + "-threads", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     {
         const std::string dir2 = dir + "-rows";
