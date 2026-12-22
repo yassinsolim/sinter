@@ -5,3 +5,6 @@ docs/community/preset.json text eol=lf
 docs/community/runs/**/*.json text eol=lf
 # the engine build compares the table with the rows written from it by SHA-256 (cmake/flag_table.cmake)
 data/flags.toml text eol=lf
+# the console tests take the page's scripts apart line by line, and a shell script with CRLF does not run
+serve/web/*.js text eol=lf
+*.sh text eol=lf

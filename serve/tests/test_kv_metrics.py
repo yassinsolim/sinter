@@ -419,6 +419,7 @@ class EngineProcess(unittest.TestCase):
                 took = engine.preempts.seconds()
                 self.assertGreater(took, 0)
                 self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+                engine.close()                                       # before its log's folder goes
 
 
 if __name__ == "__main__":
