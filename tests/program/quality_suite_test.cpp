@@ -342,6 +342,20 @@ void test_role_filters() {
     CHECK_NEAR(s.top1, 0.5, 1e-9);
 }
 
+void test_nan_kld_percentiles() {
+    for (size_t bad = 0; bad < 5; ++bad) {
+        std::vector<ScoredRow> rows(5);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i].role = 1;
+            rows[i].kld = i == bad ? std::nan("") : 0.1 * (double) (5 - i);
+        }
+        Summary s;
+        std::string err;
+        CHECK(summarize(rows, RoleFilter::All, 100, 0, s, err));
+        for (double v : {s.kld_median, s.kld_p90, s.kld_p95, s.kld_p99, s.kld_p99_9, s.kld_max}) CHECK(std::isnan(v));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -352,6 +366,7 @@ int main() {
     test_fixture_and_scoring(tmpdir);
     test_smoke_and_max_context();
     test_role_filters();
+    test_nan_kld_percentiles();
     test_score_nonzero_offset(tmpdir);
     fs::remove_all(tmpdir, ec);
     if (g_fail != 0) {

@@ -800,13 +800,17 @@ bool summarize(const std::vector<ScoredRow>& scored, RoleFilter role, int boot, 
     }
 
     out.kld_naive_se = (n_rows >= 2) ? (sample_std(kld_vals) / std::sqrt(static_cast<double>(n_rows))) : 0.0;
-    std::sort(kld_vals.begin(), kld_vals.end());
-    out.kld_median = percentile_sorted(kld_vals, 50.0);
-    out.kld_p90 = percentile_sorted(kld_vals, 90.0);
-    out.kld_p95 = percentile_sorted(kld_vals, 95.0);
-    out.kld_p99 = percentile_sorted(kld_vals, 99.0);
-    out.kld_p99_9 = percentile_sorted(kld_vals, 99.9);
-    out.kld_max = kld_vals.back();
+    if (std::any_of(kld_vals.begin(), kld_vals.end(), [](double v) { return std::isnan(v); })) {   // NaN has no place in an order
+        out.kld_median = out.kld_p90 = out.kld_p95 = out.kld_p99 = out.kld_p99_9 = out.kld_max = nan;
+    } else {
+        std::sort(kld_vals.begin(), kld_vals.end());
+        out.kld_median = percentile_sorted(kld_vals, 50.0);
+        out.kld_p90 = percentile_sorted(kld_vals, 90.0);
+        out.kld_p95 = percentile_sorted(kld_vals, 95.0);
+        out.kld_p99 = percentile_sorted(kld_vals, 99.0);
+        out.kld_p99_9 = percentile_sorted(kld_vals, 99.9);
+        out.kld_max = kld_vals.back();
+    }
 
     if (boot >= 2 && m_convs >= 2) {
         std::mt19937_64 rng(seed);
