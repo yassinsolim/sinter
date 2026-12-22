@@ -48,7 +48,7 @@ class ExifOrientation(unittest.TestCase):
         ramp.putdata([v * 257 for v in range(256)])
         out = io.BytesIO()
         ramp.save(out, format="TIFF")
-        shades = [p[0] for p in Image.open(io.BytesIO(Vision.normalize(out.getvalue()))).getdata()]
+        shades = Image.open(io.BytesIO(Vision.normalize(out.getvalue()))).getchannel(0).tobytes()
         self.assertLessEqual(max(abs(a - b) for a, b in zip(shades, range(256))), 1)
 
 
