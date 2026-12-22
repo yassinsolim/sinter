@@ -113,6 +113,18 @@ class Structured(unittest.TestCase):
         fmt = {"type": "json_schema", "json_schema": {"name": "local", "schema": schema}}
         self.assertEqual(self.chat('{"answer":4}', response_format=fmt)[0], 200)
 
+    def test_a_null_strict_is_the_default(self):
+        schema = object_schema({"answer": {"type": "integer"}})
+        fmt = {"type": "json_schema", "json_schema": {"name": "x", "strict": None, "schema": schema}}
+        self.assertEqual(self.chat('{"answer":4}', response_format=fmt)[0], 200)
+
+    def test_a_non_finite_number_in_a_schema_is_refused_before_streaming(self):
+        for bound in (float("inf"), float("nan")):
+            schema = object_schema({"answer": {"type": "number", "maximum": bound}})
+            fmt = {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}
+            with self.subTest(bound=bound):
+                self.assertEqual(self.chat('{"answer":4}', response_format=fmt, stream=True)[0], 400)
+
     def test_malformed_formats_are_rejected_before_loading(self):
         formats = ([], {"type": "unsupported"},
                    {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}},
