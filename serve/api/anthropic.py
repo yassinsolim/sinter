@@ -8,6 +8,7 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
 from serve.prompt import tokens_known
 from serve.service import Service
+from serve.util.text import utf8_safe
 
 
 _EVENT_BLOCK_KIND = {
@@ -61,7 +62,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             ev: Event = x
             ev_kind = ev.kind
             if ev_kind == "tool_args":
-                d = {"type": "input_json_delta", "partial_json": ev.text}
+                d = {"type": "input_json_delta", "partial_json": utf8_safe(ev.text)}
                 if want_lp:
                     yield delta(d, "tool")
                 else:
@@ -112,7 +113,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if ev_kind != "tool_start":            # tool_start's input follows as tool_args pieces
                 used_tool = True
-                d = {"type": "input_json_delta", "partial_json": json.dumps(call.arguments, ensure_ascii=False)}
+                d = {"type": "input_json_delta",
+                     "partial_json": utf8_safe(json.dumps(call.arguments, ensure_ascii=False))}
                 if want_lp:
                     yield delta(d, "tool")
                 else:
