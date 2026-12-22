@@ -144,6 +144,7 @@ struct Scan {
         out = scratch;
         return true;
     }
+    /// Digits only. More than 18 of them, past which a value could wrap, are refused.
     bool integer(int64_t& v) {
         const char* const data = s.data();
         const size_t n = s.size();
@@ -157,7 +158,7 @@ struct Scan {
             ++i;
         }
         v = (int64_t) acc;
-        return i > b;
+        return i > b && i - b <= 18;
     }
 };
 

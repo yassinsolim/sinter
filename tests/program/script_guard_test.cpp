@@ -70,6 +70,8 @@ void test_decode_pack_bytes() {
     sv.build(bytes, {2});
     check(sv.token_script(0) == kScriptLatin && (sv.token_script(1) & kScriptCJK) != 0 && sv.token_script(2) == 0,
           "decode_pack_bytes -> ScriptVocab classifies tokens and ignores control/EOS");
+    check(!grammar::decode_pack_bytes(vj, "[1,1", 3, {2}, bytes, markers, err) && !err.empty(),
+          "decode_pack_bytes refuses a type list cut short");
 }
 
 void test_vocab_and_guard() {

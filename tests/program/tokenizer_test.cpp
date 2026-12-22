@@ -684,6 +684,12 @@ void json_scan_edges() {
     check_bad("\"bad\\u123G\"");
     check_bad("\"bad\\uD83D\\u12\"");
     check_bad("\"bad\\uD83D\\uZZZZ\"");
+    // Integers: 18 digits at most
+    {
+        int64_t v = 0;
+        CHECK(Scan{"999999999999999999"}.integer(v) && v == 999999999999999999);
+        CHECK(!Scan{"1000000000000000000"}.integer(v) && !Scan{"18446744073709551615"}.integer(v) && !Scan{""}.integer(v));
+    }
 }
 
 void memo_and_map_edges() {
@@ -802,6 +808,10 @@ void memo_and_map_edges() {
     CHECK(t.encode("ab", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{2}));
     CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{10}));
     CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
+    // An id no table can be sized by, and a type list cut short
+    CHECK(!t.load("{\"a\":0,\"b\":18446744073709551615}", "", "[]", err) && err == "vocab.json: bad entry");
+    CHECK(!t.load("{\"a\":0,\"b\":999999999999}", "", "[]", err) && err == "vocab.json: bad entry");
+    CHECK(!t.load("{\"a\":0,\"b\":1}", "", "[1,1", err) && err == "token_type.json: the array does not end");
 }
 
 }  // namespace
