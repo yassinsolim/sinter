@@ -620,14 +620,10 @@ class Router(RouterStatus):
         with self.cv:
             others = [s for s in self.active if s is not shown] if len(self.active) > 1 else []
         sample = shown.telemetry_extra()
-        if shown in self.pools:
-            sample["slot_tok_s"] = [*sample["slot_tok_s"],
-                                    *(r["tok_s"] for replica in self.pools[shown][1:] for r in replica.slot_table()[0])]
-        for svc in others:
-            for replica in self.replicas_for(svc):
-                extra = replica.telemetry_extra()
-                sample["tok_s"] = (sample.get("tok_s") or 0.0) + (extra.get("tok_s") or 0.0)
-                sample["slot_tok_s"] = [*sample["slot_tok_s"], *extra["slot_tok_s"]]
+        for replica in [*self.replicas_for(shown)[1:], *(r for svc in others for r in self.replicas_for(svc))]:
+            extra = replica.telemetry_extra()
+            sample["tok_s"] = (sample.get("tok_s") or 0.0) + (extra.get("tok_s") or 0.0)
+            sample["slot_tok_s"] = [*sample["slot_tok_s"], *extra["slot_tok_s"]]
         return sample
 
     def stop_telemetry(self) -> None:

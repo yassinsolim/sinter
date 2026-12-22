@@ -146,9 +146,9 @@ class ConsoleLines:
     def _slot(self, b: int, c: dict, now: float) -> None:
         with self.lock:
             prev = self.slots.get(b)
-            # an engine run starts from zero: its first line counts from there
+            # an engine run starts from zero, and only its first line can still have no window
             runs = self.runs.setdefault(b, collections.deque(maxlen=16))
-            new_run = prev is None or c["windows"] < prev["windows"] or any(c[k] < prev[k] for k in COUNTS)
+            new_run = prev is None or c["windows"] == 0 or any(c[k] < prev[k] for k in COUNTS)
             prev_acc = [] if new_run else (prev.get("accept") or [])
             if new_run:
                 prev = dict.fromkeys(COUNTS, 0)

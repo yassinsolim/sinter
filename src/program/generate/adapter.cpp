@@ -152,19 +152,18 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
                     std::printf("R %lld %d\n", (long long) (pos + t), row_next);
                 }
                 pos += pr.n_tokens;
-                done = end;
-                continue;
+            } else {
+                const int64_t base = pos;
+                if (report) pr.progress = [&, base](int n) { report_at(base + n); };
+                if (report) pr.live = [&, base](int n) { live_at(base + n); };
+                const auto tp = Clock::now();
+                r = sess.prefill_chunk(pr);
+                basalt::log::info("basalt generate", "batched prefill %d tokens in %.0f ms", pr.n_tokens,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
+                pos += pr.n_tokens;
+                if (r.ok()) report_at(pos);
             }
-            const int64_t base = pos;
-            if (report) pr.progress = [&, base](int n) { report_at(base + n); };
-            if (report) pr.live = [&, base](int n) { live_at(base + n); };
-            const auto tp = Clock::now();
-            r = sess.prefill_chunk(pr);
-            basalt::log::info("basalt generate", "batched prefill %d tokens in %.0f ms", pr.n_tokens,
-                         std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
-            pos += pr.n_tokens;
             done = end;
-            if (r.ok()) report_at(pos);
         }
         if (r.ok() && i < images.size()) {
             const auto tp = Clock::now();
@@ -278,7 +277,10 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         emit(next);
         std::fflush(stdout);
     }
-    if (teacher && !oracle.empty()) next = (int32_t) oracle[0];
+    if (teacher && !oracle.empty()) {
+        if (max_new > 0 && oracle[0] != next) ++differ;
+        next = (int32_t) oracle[0];
+    }
     while (!stop && made < max_new) {
         const auto w0 = Clock::now();
         int n_draft = 0;

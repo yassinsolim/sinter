@@ -251,6 +251,20 @@ def same_tokens(a, b) -> bool:
     return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
 
 
+def refuse_overwriting_an_input(a) -> None:
+    """--force replaces an old pack at --out, never a file the conversion reads."""
+    out = Path(a.out)
+    if not out.exists():
+        return
+    try:
+        inputs = source_paths(a.gguf) + [Path(p) for p in (a.mmproj, a.mtp_dense, a.draft_vocab, a.dspark, a.dfly) if p]
+    except S.ConvertError as e:
+        die(str(e))
+    for p in inputs:
+        if p.exists() and out.samefile(p):
+            die(f"--out {out} is also an input ({p})")
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -770,6 +784,8 @@ def main():
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify:
+        if not Path(a.verify).is_file():
+            ap.error(f"missing input: {a.verify}")
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
@@ -883,6 +899,7 @@ def main():
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
+    refuse_overwriting_an_input(a)
     if a.nvfp4:
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
             ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")

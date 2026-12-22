@@ -92,7 +92,7 @@ public:
     }
     // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 ? cli::lookup_window(o).value_or(o.spec) : 0;
+        if (o.spec_given) return o.spec >= 2 ? cli::lookup_window(o).value_or(std::min(o.spec, kernels::kVerifySegMaxT)) : 0;
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;

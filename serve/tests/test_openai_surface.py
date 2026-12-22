@@ -30,8 +30,8 @@ class FinishReason(unittest.TestCase):
 class Surface(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
-        self.httpd = serve(Service(MockEngine(tok, "Thinking.</think>answer of basalt", max_context=4096), tok, TEMPLATE),
-                           port=0)
+        self.svc = Service(MockEngine(tok, "Thinking.</think>answer of basalt", max_context=4096), tok, TEMPLATE)
+        self.httpd = serve(self.svc, port=0)
         self.port = self.httpd.server_address[1]
 
     def tearDown(self):
@@ -174,6 +174,52 @@ class Surface(unittest.TestCase):
         self.assertEqual(status, 404, raw)
         error = json.loads(raw)["error"]
         self.assertEqual((error["code"], error["type"]), ("unknown_url", "invalid_request_error"))
+
+    # --- replies that cannot be encoded as they are
+    def test_a_lone_surrogate_in_a_calls_arguments_is_replaced(self):
+        call = ('ok</think><tool_call>\n<function=f>\n<parameter=o>\n{"a": "\\ud83d"}\n</parameter>\n</function>\n'
+                '</tool_call>')
+        schema = {"type": "object", "properties": {"o": {"type": "object"}}}
+        self.svc.engine = MockEngine(ByteTokenizer(), call, max_context=4096)
+        openai = {"model": "basalt", "messages": MSGS, "max_tokens": 400,
+                  "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}]}
+        anthropic = {**openai, "tools": [{"name": "f", "input_schema": schema}]}
+
+        status, raw = self.post("/v1/chat/completions", openai)
+        self.assertEqual(status, 200, raw)
+        arguments = json.loads(raw)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        self.assertEqual(json.loads(arguments), {"o": {"a": "\ufffd"}})
+        chunks = self.stream(openai)
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+        pieces = [c["function"]["arguments"] for chunk in chunks
+                  for c in chunk["choices"][0]["delta"].get("tool_calls", [])]
+        self.assertEqual(json.loads("".join(pieces)), {"o": {"a": "\ufffd"}})
+
+        status, raw = self.post("/v1/messages", anthropic)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([b["input"] for b in json.loads(raw)["content"] if b["type"] == "tool_use"],
+                         [{"o": {"a": "\ufffd"}}])
+        status, raw = self.post("/v1/messages", {**anthropic, "stream": True})
+        self.assertEqual(status, 200, raw)
+        events = [json.loads(line[len("data: "):]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual(events[-1]["type"], "message_stop")
+        self.assertEqual(json.loads("".join(e["delta"].get("partial_json", "") for e in events
+                                            if e["type"] == "content_block_delta")), {"o": {"a": "\ufffd"}})
+
+    # --- raw completions
+    def test_a_raw_completions_decode_windows_are_its_own(self):
+        class Drafting(MockEngine):
+            def generate(self, *args, **kwargs):
+                try:
+                    yield from super().generate(*args, **kwargs)
+                finally:                            # the server closes the generator at the stop token
+                    self.last = {"windows": 10, "generated": 20, "decode_ms": 100.0, "prompt_ms": 5.0,
+                                 "prompt_tokens": 2, "reused": 0, "finish": "stop"}
+        self.svc.engine = Drafting(ByteTokenizer(), "x" * 20, max_context=4096)
+        for _ in range(2):
+            status, raw = self.post("/v1/completions", {"model": "basalt", "prompt": "hi", "max_tokens": 64})
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(self.svc.last_timings["decode_windows"], 10)
 
 
 if __name__ == "__main__":

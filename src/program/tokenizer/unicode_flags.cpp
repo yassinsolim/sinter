@@ -6,6 +6,9 @@
 // symbol 0x40, control 0x80, undefined 0x01. A run ends where the next one starts.
 #include "unicode_flags.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 namespace basalt::program::tokenizer {
 
 namespace {
@@ -575,79 +578,67 @@ size_t emit_digits_left3(const uint8_t* s, size_t size, const uint16_t* table,
     return q;
 }
 
-size_t emit_digits_right3(const uint8_t* s, size_t size, const uint16_t* table,
-                          size_t start, size_t next_pos, std::vector<size_t>& ends) {
-    size_t q = next_pos;
-    if (next_pos == start + 1) {
-        while (q < size && is_ascii_digit(s[q])) ++q;
-        if (q >= size || s[q] < 0x80) {
-            size_t p = start;
-            const size_t lead = (q - start) % 3;
-            if (lead != 0) {
-                p += lead;
-                ends.push_back(p);
-            }
-            while (p < q) {
-                p += 3;
-                ends.push_back(p);
-            }
-            return q;
-        }
-    }
-    size_t count = (next_pos == start + 1) ? (q - start) : 1;
-    while (q < size) {
-        const uint8_t nb = s[q];
-        if (nb < 0x80) {
-            if (!is_ascii_digit(nb)) break;
-            ++q;
-        } else {
-            size_t len = 0;
-            const uint32_t c = decode_cp(s, size, q, len);
-            if (!(table[c] & kNumber)) break;
-            q += len;
-        }
-        ++count;
-    }
-    const size_t lead = count % 3;
-    size_t step = lead != 0 ? lead : 3;
-    size_t p = start;
-    size_t rem = count;
-    while (rem > 0) {
-        for (size_t k = 0; k < step; ++k) {
-            if (s[p] < 0x80) {
-                ++p;
-            } else {
-                size_t len = 0;
-                (void) decode_cp(s, size, p, len);
-                p += len;
-            }
-        }
-        ends.push_back(p);
-        rem -= step;
-        step = 3;
-    }
-    return q;
+// The first code point of every run of ten decimal digits (\p{Nd}); the mathematical digits are five runs.
+constexpr uint32_t kDecimalZeros[] = {
+    0x0030,  0x0660,  0x06F0,  0x07C0,  0x0966,  0x09E6,  0x0A66,  0x0AE6,  0x0B66,  0x0BE6,  0x0C66,  0x0CE6,  0x0D66,  0x0DE6,
+    0x0E50,  0x0ED0,  0x0F20,  0x1040,  0x1090,  0x17E0,  0x1810,  0x1946,  0x19D0,  0x1A80,  0x1A90,  0x1B50,  0x1BB0,  0x1C40,
+    0x1C50,  0xA620,  0xA8D0,  0xA900,  0xA9D0,  0xA9F0,  0xAA50,  0xABF0,  0xFF10,  0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136,
+    0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60,
+    0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E950, 0x1FBF0,
+};
+
+bool is_decimal(uint32_t c) {
+    const uint32_t* above = std::upper_bound(std::begin(kDecimalZeros), std::end(kDecimalZeros), c);
+    return above != std::begin(kDecimalZeros) && c - above[-1] <= 9u;
 }
 
-template <bool RightAlignDigits, bool ResplitCjk, bool GroupUnmatched>
+// A run of numbers from `start`: its decimal digits in right-aligned groups of 3, whatever stands between them whole.
+size_t emit_digits_right3(const uint8_t* s, size_t size, const uint16_t* table, size_t start, std::vector<size_t>& ends) {
+    size_t q = start;
+    while (q < size && is_ascii_digit(s[q])) ++q;
+    if (q > start && (q >= size || s[q] < 0x80)) {
+        size_t p = start + (q - start) % 3;
+        if (p > start) ends.push_back(p);
+        while (p < q) ends.push_back(p += 3);
+        return q;
+    }
+    const auto next_number = [&](size_t at) {
+        const DecodedCp d = peek_cp(s, size, table, at);
+        return (d.fl & kNumber) ? d : DecodedCp{kOutOfRange, 0, at};
+    };
+    size_t p = start;
+    for (DecodedCp d = next_number(p); d.fl != 0; d = next_number(p)) {
+        const bool decimal = is_decimal(d.cp);
+        size_t count = 0;
+        for (q = p; d.fl != 0 && is_decimal(d.cp) == decimal; d = next_number(q)) {
+            q = d.next;
+            ++count;
+        }
+        if (!decimal) ends.push_back(q);
+        for (size_t left = decimal ? count : 0; left > 0; --left) {
+            p = peek_cp(s, size, table, p).next;
+            if (left % 3 == 1) ends.push_back(p);
+        }
+        p = q;
+    }
+    return p;
+}
+
+template <bool RightAlignDigits>
 void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (!text || size == 0) return;
     if (ends.capacity() < size / 3 + 16) ends.reserve(size / 3 + 16);
     const uint8_t* s = reinterpret_cast<const uint8_t*>(text);
     const uint16_t* table = cpt_flag_table();
-    [[maybe_unused]] constexpr uint16_t kLetterOrMark = kLetter | kMark;
+    constexpr uint16_t kLetterOrMark = kLetter | kMark;
     constexpr uint16_t kPunctSym = kPunctuation | kSymbol;
 
-    [[maybe_unused]] bool in_gap = false;
+    bool in_gap = false;
     auto flush_gap = [&](size_t at) {
-        if constexpr (GroupUnmatched) {
-            if (in_gap) {
-                ends.push_back(at);
-                in_gap = false;
-            }
-        } else {
-            (void) at;
+        if (in_gap) {
+            ends.push_back(at);
+            in_gap = false;
         }
     };
 
@@ -693,7 +684,7 @@ void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends)
             if (fl0 & kNumber) {
                 flush_gap(pos);
                 if constexpr (RightAlignDigits) {
-                    pos = emit_digits_right3(s, size, table, pos, pos + 1, ends);
+                    pos = emit_digits_right3(s, size, table, pos, ends);
                 } else {
                     pos = emit_digits_left3(s, size, table, pos + 1, ends);
                 }
@@ -705,11 +696,7 @@ void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends)
             const uint32_t c0 = decode_cp(s, size, pos, len0);
             if (is_cjk_kana(c0)) {
                 flush_gap(pos);
-                [[maybe_unused]] const size_t cjk_start = pos;
-                [[maybe_unused]] bool all_word = true;
-                if constexpr (ResplitCjk) {
-                    all_word = (c0 >= 0x4E00u) || ((table[c0] & kLetterOrMark) != 0);
-                }
+                bool all_word = (c0 >= 0x4E00u) || ((table[c0] & kLetterOrMark) != 0);
                 size_t q = pos + len0;
                 while (q < size) {
                     const uint8_t nb = s[q];
@@ -718,34 +705,30 @@ void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends)
                     const uint32_t nc = ((uint32_t) (nb & 0x0F) << 12) | ((uint32_t) (s[q + 1] & 0x3F) << 6) |
                                         (uint32_t) (s[q + 2] & 0x3F);
                     if (!is_cjk_kana(nc)) break;
-                    if constexpr (ResplitCjk) {
-                        if (nc < 0x4E00u && !(table[nc] & kLetterOrMark)) all_word = false;
-                    }
+                    if (nc < 0x4E00u && !(table[nc] & kLetterOrMark)) all_word = false;
                     q += 3;
                 }
-                if constexpr (ResplitCjk) {
-                    if (!all_word) {
-                        bool cjk_gap = false;
-                        size_t p = cjk_start;
-                        while (p < q) {
-                            const DecodedCp cc = peek_cp(s, q, table, p);
-                            const size_t nxt = match_words_at<false>(s, q, table, p, cc);
-                            if (nxt > p) {
-                                if (cjk_gap) {
-                                    ends.push_back(p);
-                                    cjk_gap = false;
-                                }
-                                ends.push_back(nxt);
-                                p = nxt;
-                            } else {
-                                cjk_gap = true;
-                                p = cc.next;
+                if (!all_word) {
+                    bool cjk_gap = false;
+                    size_t p = pos;
+                    while (p < q) {
+                        const DecodedCp cc = peek_cp(s, q, table, p);
+                        const size_t nxt = match_words_at<false>(s, q, table, p, cc);
+                        if (nxt > p) {
+                            if (cjk_gap) {
+                                ends.push_back(p);
+                                cjk_gap = false;
                             }
+                            ends.push_back(nxt);
+                            p = nxt;
+                        } else {
+                            cjk_gap = true;
+                            p = cc.next;
                         }
-                        if (cjk_gap) ends.push_back(q);
-                        pos = q;
-                        continue;
                     }
+                    if (cjk_gap) ends.push_back(q);
+                    pos = q;
+                    continue;
                 }
                 pos = q;
                 ends.push_back(pos);
@@ -755,7 +738,7 @@ void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends)
             if (fl0 & kNumber) {
                 flush_gap(pos);
                 if constexpr (RightAlignDigits) {
-                    pos = emit_digits_right3(s, size, table, pos, pos + len0, ends);
+                    pos = emit_digits_right3(s, size, table, pos, ends);
                 } else {
                     pos = emit_digits_left3(s, size, table, pos + len0, ends);
                 }
@@ -770,11 +753,7 @@ void pretok_cjk_stream(const char* text, size_t size, std::vector<size_t>& ends)
             ends.push_back(nxt);
             pos = nxt;
         } else {
-            if constexpr (GroupUnmatched) {
-                in_gap = true;
-            } else {
-                ends.push_back(cur.next);
-            }
+            in_gap = true;
             pos = cur.next;
         }
     }
@@ -789,10 +768,10 @@ const uint16_t* cpt_flag_table() {
 }
 
 void pretok_cjk_words(const char* text, size_t size, std::vector<size_t>& ends, CjkWordMode mode) {
-    if (mode == CjkWordMode::Right3Direct) {
-        pretok_cjk_stream<true, false, false>(text, size, ends);
+    if (mode == CjkWordMode::Right3Resplit) {
+        pretok_cjk_stream<true>(text, size, ends);
     } else {
-        pretok_cjk_stream<false, true, true>(text, size, ends);
+        pretok_cjk_stream<false>(text, size, ends);
     }
 }
 

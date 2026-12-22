@@ -41,6 +41,13 @@ int main() {
     check("mixed_text_digits", "ERNIE 5.5 has 280000 params", {"ERNIE", " ", "5", ".", "5", " has", " ", "280", "000", " params"});
     check("cjk_isolated", "Hello世界12345!", {"Hello", "世界", "12", "345", "!"});
     check("punct_letter", "foo.bar", {"foo", ".bar"});
+    check("superscript_after_digits", "1000²", {"1", "000", "²"});
+    check("fraction_after_digits", "12345½", {"12", "345", "½"});
+    check("other_numbers_whole", "²³①½ 7", {"²³①½", " ", "7"});
+    check("wide_digits", "１２３４回", {"１", "２３４", "回"});
+    check("digits_after_superscript", "²1234x", {"²", "1", "234", "x"});
+    check("kana_middle_dot", "スター・ウォーズ", {"スター", "・", "ウォーズ"});
+    check("unmatched_whole", "\x01\x02\x03" "a", {"\x01\x02", "\x03" "a"});
     std::printf("ernie55_pretok_test: %d failures\n", g_fail);
     return g_fail ? 1 : 0;
 }

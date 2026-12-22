@@ -300,7 +300,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
     // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
     if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+        const int k = sl.sfx->propose(std::min(s.max_window() - 1, (int) std::size(sl.sbuf)), sl.sbuf);
         const int m = sl.sfx->last_match();
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them

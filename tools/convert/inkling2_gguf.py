@@ -380,8 +380,12 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             if gt != "NVFP4" or dt != "NVFP4":
                 die(f"layer {l}: gate_up is {gt} and down is {dt}; an NVFP4 layer needs both in NVFP4")
             for tbl, kind in ((expert_gu_scale, "ffn_gate_up_exps"), (expert_dn_scale, "ffn_down_exps")):
-                if l not in tbl or tuple(tbl[l][1].shape) != (n_expert,):
+                if l not in tbl or tuple(tbl[l][1].shape) != (n_expert,) or tbl[l][1].type_name != "F32":
                     die(f"blk.{l}.{kind}.scale is missing: an NVFP4 layer needs one FP32 scale per expert")
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], 2 * inter * S.nvfp4_row_bytes(hidden)),
+                                         ("down", experts_dn[l], hidden * S.nvfp4_row_bytes(inter))):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
             layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "nvfp4"))
         elif gt == "Q8_0" and dt == "Q8_0":
             gu_eb = 2 * inter * _row_bytes(gt, hidden)
@@ -413,7 +417,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
 
     kv = _map_kv(src_kv, name, expert_type)
     base = ModelFile(a.sections_from, one_file=True) if a.sections_from else None
-    mmproj = pathlib.Path(a.mmproj) if a.mmproj else None
+    mmproj = pathlib.Path(a.mmproj) if a.mmproj and not a.no_vision else None
     if mmproj and not mmproj.is_file():
         die(f"missing --mmproj: {mmproj}")
 
@@ -510,6 +514,8 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                         data = bytes(H.pread(pstr, foff, nbytes))
                     else:
                         arr = _read_f32(pstr, foff, nbytes, ti.type_name).reshape(-1, shape[0])
+                        if not np.isfinite(arr).all():
+                            die(f"{dname} holds a non-finite value")
                         data = S.q8_0(arr)
                 elif form == "BF16":
                     data = _read_bf16_bytes(pstr, foff, nbytes, ti.type_name)
@@ -547,7 +553,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             if mmproj:
                 job.file("vision/mmproj", mmproj)
                 vision_meta = {"projector": "inkling2v", "source": mmproj.name}
-            elif base and "vision/mmproj" in base.sections:
+            elif base and not a.no_vision and "vision/mmproj" in base.sections:
                 off, sz = base.sections["vision/mmproj"][:2]
                 def _copy_mmproj():
                     with open(base.path, "rb") as bf:

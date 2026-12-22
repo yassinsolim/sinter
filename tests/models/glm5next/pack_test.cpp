@@ -7,6 +7,7 @@
 // layer, 4 routed experts (layers 1,2 + drafter 3), 2 hyper-connection streams off, kpool 2.
 #include "models/glm5next/pack.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -41,7 +42,7 @@ std::string fixture() {
     return "";
 }
 
-/// The two refusal cases in main() rewrite the pack: layout digits here, a geometry key's name there. Both need the
+/// The refusal cases in main() rewrite the pack: layout digits here, a meta key's name there. They need the
 /// whole file in memory, which only a fixture allows - run against a real pack, the read is what takes the process
 /// down - so ask first and skip the case instead. True: too big, and `bytes` stays empty.
 bool pack_too_big_to_patch(const std::string& path, std::vector<unsigned char>& bytes) {
@@ -193,37 +194,37 @@ int main() {
     }
 
     {
-        // a geometry key the converter renamed is refused by name: read as 0 it would only surface as a wrong size
-        std::vector<unsigned char> bytes;
-        if (pack_too_big_to_patch(path, bytes)) {
-            std::printf("      SKIP: %s is not a fixture, so its geometry keys cannot be renamed\n", path.c_str());
-        } else {
-            const std::string needle = "\"block_count\":";
-            size_t at = std::string::npos;
-            for (size_t i = 0; i + needle.size() <= bytes.size(); ++i)
-                if (std::equal(needle.begin(), needle.end(), bytes.begin() + (long) i)) {
-                    at = i;
-                    break;
-                }
-            check(at != std::string::npos, "the fixture's meta names block_count");
-            if (at != std::string::npos) {
-                bytes[at + 1] = 'x';   // "block_count" -> "xbck_count", same length, so only the name changed
-                const std::string copy = "/tmp/glm5next_renamed_key.basalt";
-                bool written = false;
-                if (FILE* w = std::fopen(copy.c_str(), "wb")) {
-                    written = std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size();
-                    std::fclose(w);
-                }
-                check(written, "the renamed copy was written");
-                if (written) {
-                    basalt::models::glm5next::Pack q;
-                    std::string qerr;
-                    check(!basalt::models::glm5next::open_pack(copy, q, qerr),
-                          "a pack with a renamed geometry key is refused at the open");
-                    check(qerr.find("block_count") != std::string::npos, "the refusal names the missing key");
-                    if (!qerr.empty()) std::printf("      refusal: %s\n", qerr.c_str());
-                    std::remove(copy.c_str());
-                }
+        // renamed keys, refused by name: a geometry key read as 0 would only surface as a wrong size, and a tensor
+        // without an offset has no bytes to read
+        struct Renamed {
+            const char* key;
+            const char* named;
+        };
+        for (const Renamed& c : {Renamed{"\"block_count\":", "block_count"}, Renamed{"\"offset\":", "has no offset"}}) {
+            std::vector<unsigned char> bytes;
+            if (pack_too_big_to_patch(path, bytes)) {
+                std::printf("      SKIP: %s is not a fixture, so its keys cannot be renamed\n", path.c_str());
+                break;
+            }
+            const std::string needle = c.key;
+            const auto at = std::search(bytes.begin(), bytes.end(), needle.begin(), needle.end());
+            check(at != bytes.end(), "the fixture's meta names the key");
+            if (at == bytes.end()) continue;
+            at[1] = 'x';   // same length, so only the name changed
+            const std::string copy = "/tmp/glm5next_renamed_key.basalt";
+            bool written = false;
+            if (FILE* w = std::fopen(copy.c_str(), "wb")) {
+                written = std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size();
+                std::fclose(w);
+            }
+            check(written, "the renamed copy was written");
+            if (written) {
+                basalt::models::glm5next::Pack q;
+                std::string qerr;
+                check(!basalt::models::glm5next::open_pack(copy, q, qerr), "a pack with a renamed key is refused at the open");
+                check(qerr.find(c.named) != std::string::npos, "the refusal names the missing key");
+                if (!qerr.empty()) std::printf("      refusal: %s\n", qerr.c_str());
+                std::remove(copy.c_str());
             }
         }
     }

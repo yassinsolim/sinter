@@ -208,6 +208,11 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
 
+    def test_default_name_has_no_file_suffix(self):
+        arch = convert.A.for_architecture("hy_v4_flash")
+        self.assertEqual(arch.default_name("Hy4-flash-Q4_K_M.gguf", {}), "Hy4-flash Q4_K_M")
+        self.assertEqual(arch.default_name("Hy4-flash-Q4_K_M-00001-of-00002.gguf", {}), "Hy4-flash Q4_K_M")
+
     def test_mmproj_preserves_meta_vision_and_license_quantized_by(self):
         from gguf_reader import GGUFFile
         g0 = GGUFFile(self.gguf)
