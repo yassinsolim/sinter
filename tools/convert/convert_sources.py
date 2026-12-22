@@ -19,7 +19,7 @@ import arch as A  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 from convert_job import (Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices, mtp_lost_note,  # noqa: E402
                          source_record)
 
@@ -353,7 +353,6 @@ def from_exl3(a) -> None:
     import checkpoint as C
     import exl3_checkpoint as E
     out, src = Path(a.out), Path(a.sections_from)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
@@ -411,9 +410,7 @@ def from_exl3(a) -> None:
     mtp_lost = mtp_lost_matrices(base, base_meta)
     if mtp_lost:
         print(mtp_lost_note(src.name), flush=True)
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     replaced = ("experts", "experts.layout", "meta", "dense", "dense.index", "gguf", "hc8") + EXL3_DROPPED_SECTIONS
     if mtp_lost:
@@ -507,7 +504,7 @@ def from_exl3(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 

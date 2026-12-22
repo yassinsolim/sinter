@@ -59,9 +59,11 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
         else:
             os.link(partial, out)               # create the destination name only if it is still absent
     except FileExistsError:
-        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
-    finally:
         partial.unlink(missing_ok=True)
+        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+    except OSError as e:                        # a pack open elsewhere, a filesystem without hard links
+        raise SystemExit(f"convert: cannot publish {out}: {e}; the finished pack is kept as {partial}") from None
+    partial.unlink(missing_ok=True)             # the staging name os.link leaves
 
 
 FLOAT = {"BF16", "F32", "F16"}
