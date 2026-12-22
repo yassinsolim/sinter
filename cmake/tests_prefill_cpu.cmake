@@ -29,6 +29,12 @@ if(BUILD_TESTING)
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
                  ${BASALT_PEER_ARCH_FLAGS})
   endif()
+  # a second card's staging groups before and after the routing is known (host only)
+  add_executable(expert_groups_test tests/prefill/expert_groups_test.cpp)
+  target_include_directories(expert_groups_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(expert_groups_test PRIVATE warnings)
+  basalt_cpu_test(NAME expert_groups_test COMMAND expert_groups_test)
+  set_tests_properties(expert_groups_test PROPERTIES TIMEOUT 60)
   if(BASALT_MODEL_QWEN4EXP)
   # --spec against the verify rows one sequence may take (host only)
   add_executable(qwen4exp_speculation_options_test tests/models/qwen4exp/cli/speculation_options_test.cpp
