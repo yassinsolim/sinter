@@ -2460,14 +2460,6 @@ bool Qwen4MetalEngine::generate(const std::string& prompt,
         const std::string& piece = tok_.token_bytes(tok);
         output_text += piece;
         ++stats.gen_tokens;
-        for (const auto& s : sp.stop) {
-            if (!s.empty() && output_text.size() >= s.size() &&
-                output_text.compare(output_text.size() - s.size(), s.size(), s) == 0) {
-                output_text.resize(output_text.size() - s.size());
-                stats.finish_reason = "stop";
-                return false;
-            }
-        }
         if (on_token && !on_token(piece, tok)) {
             stats.finish_reason = "stop";
             return false;
