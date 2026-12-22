@@ -262,7 +262,11 @@ class Plan:
         self.items.update(R.side_items(ck.where, tc))
         if set(engram_w) != set(engram_s):
             raise S.ConvertError("an Engram layer lacks its weight or scale tensor")
-        self.engram: list[tuple[int, str]] = sorted((l, max(engram_w[l], engram_s[l])) for l in engram_w)
+        # the pack's tables follow engram_layer_ids, the order the metadata's row offsets are computed in
+        layers = [int(x) for x in tc.get("engram_layer_ids") or []]
+        if sorted(layers) != sorted(engram_w):
+            raise S.ConvertError(f"config.json: engram_layer_ids is {layers}; the checkpoint has Engram tables for {sorted(engram_w)}")
+        self.engram: list[tuple[int, str]] = [(l, max(engram_w[l], engram_s[l])) for l in layers]
         # every shard read, the one each item waits for (the last of its tensors and their scales), and when each
         # shard is no longer needed
         deps = {k: {ck.where[n] for n in srcs} | {ck.where[n[:-7] + ".scale"] for n in srcs
@@ -273,6 +277,8 @@ class Plan:
         self.before, self.after = self.files[:last + 1], self.files[last + 1:]
         if any(f in self.before for _, f in self.engram):
             raise S.ConvertError("an Engram table comes before the last layer's experts in file order")
+        if any(a[1] > b[1] for a, b in zip(self.engram, self.engram[1:])):
+            raise S.ConvertError("the Engram tables are not in engram_layer_ids order in the shards")
         order = {f: i for i, f in enumerate(self.files)}
         last_use = dict(order)
         self.trigger = {k: max(d, key=order.get) for k, d in deps.items()}

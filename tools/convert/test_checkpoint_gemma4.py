@@ -134,6 +134,25 @@ class VisionTower(unittest.TestCase):
             build({"vision_cfg": {"use_clipped_linears": True}})
 
 
+class TiedHead(unittest.TestCase):
+    def plan(self, dt, shape):
+        tc = {"model_type": "gemma4_text", "num_hidden_layers": 0, "layer_types": [], "hidden_size": TEXT_H,
+              "vocab_size": 32, "intermediate_size": 32}
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc}))
+            write_safetensors(d / "model-00001-of-00001.safetensors", {
+                G.TEXT + "embed_tokens.weight": (dt, shape, bytes(shape[0] * shape[1] * (4 if dt == "F32" else 2))),
+                G.TEXT + "norm.weight": ("BF16", (TEXT_H,), bytes(2 * TEXT_H))})
+            return G.Plan(C.Checkpoint(d), None)
+
+    def test_the_head_is_rounded_from_a_bf16_embedding_only(self):
+        self.assertIn("output.weight", self.plan("BF16", (32, TEXT_H)).tensors)
+        for dt, shape in (("F32", (32, TEXT_H)), ("BF16", (TEXT_H, 32))):
+            with self.subTest(dt=dt, shape=shape), self.assertRaisesRegex(S.ConvertError, "embed_tokens.weight"):
+                self.plan(dt, shape)
+
+
 def _ref_f8_job(op: str, u16: np.ndarray, K: int, row0: int, rows: int, sc):
     """Direct float64 reference matching the baseline _job semantics."""
     src_rows, src_cols = u16.shape

@@ -343,6 +343,31 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("mtp.0.mystery.weight", str(cm.exception))
         self.assertFalse((self.t / "bad.basalt").exists())
 
+    def engram_plan(self, ids, shard_of):
+        """The plan of a checkpoint with Engram tables in both layers, layer l's in shard number shard_of[l]."""
+        cfg = json.loads((self.ck / "config.json").read_text())
+        cfg["text_config"].update(engram_layer_ids=ids, engram_num_embeddings=[self.rows] * len(ids))
+        (self.ck / "config.json").write_text(json.dumps(cfg))
+        idx = json.loads((self.ck / "model.safetensors.index.json").read_text())
+        for l, i in shard_of.items():
+            for part in ("weight", "scale"):
+                idx["weight_map"][f"layers.{l}.engram.embed.{part}"] = f"model-{i:05d}-of-00008.safetensors"
+        (self.ck / "model.safetensors.index.json").write_text(json.dumps(idx))
+        return D.Plan(D.Shards(self.ck, False, convert.source_record))
+
+    def test_engram_tables_follow_engram_layer_ids(self):
+        self.assertEqual([l for l, _ in self.engram_plan([0, 1], {0: 7, 1: 8}).engram], [0, 1])
+        self.assertEqual([l for l, _ in self.engram_plan([1, 0], {0: 7, 1: 7}).engram], [1, 0])   # one shard, read in any order
+
+    def test_engram_tables_out_of_order_are_refused(self):
+        for ids, shard_of in (([0, 1], {0: 8, 1: 7}), ([1, 0], {0: 7, 1: 8})):
+            with self.subTest(ids=ids), self.assertRaisesRegex(S.ConvertError, "not in engram_layer_ids order"):
+                self.engram_plan(ids, shard_of)
+
+    def test_engram_layers_other_than_the_configs_are_refused(self):
+        with self.assertRaisesRegex(S.ConvertError, "engram_layer_ids is"):
+            self.engram_plan([0], {})
+
 
 class ScaleTest(unittest.TestCase):
     def test_block_scales_on_rows_are_exact_at_any_row_offset(self):

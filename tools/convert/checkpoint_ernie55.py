@@ -651,11 +651,11 @@ def model_kv(ck: ErnieCheckpoint, name: str) -> dict:
     kv = {"general.architecture": ARCH, "general.type": "model", "general.name": name}
     if "license" in card:
         kv["general.license"] = card["license"]
-    if "temperature" in gen:
+    if gen.get("temperature") is not None:
         kv["general.sampling.temp"] = C.f32(gen["temperature"])
-    if "top_p" in gen:
+    if gen.get("top_p") is not None:
         kv["general.sampling.top_p"] = C.f32(gen["top_p"])
-    kv["general.sampling.top_k"] = int(gen.get("top_k", 0))
+    kv["general.sampling.top_k"] = int(gen.get("top_k") or 0)
     kv.update({
         A + "block_count": int(_req(c, "num_hidden_layers")),
         A + "first_k_dense_replace": int(_req(c, "first_k_dense_replace")),
