@@ -156,7 +156,7 @@ def _arguments(raw, param) -> dict:
         raise ResponsesError("function_call arguments must be a JSON string", param)
     try:
         value = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {"arguments": raw}
     return value if isinstance(value, dict) else {"arguments": value}
 

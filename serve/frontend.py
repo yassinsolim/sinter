@@ -104,11 +104,14 @@ def _text_of(content) -> str:
             if text is not None and not isinstance(text, str):
                 raise ValueError("content text must be a string")
             out.append(text or "")
+        elif isinstance(part, dict) and part.get("type") in AUDIO_PARTS:
+            raise ValueError(f"content parts of type {part['type']!r} are not supported (text, images, videos and files are)")
     return TextParts(out) if len(out) > 1 else "".join(out)
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
+AUDIO_PARTS = ("input_audio", "audio_url", "audio")
 VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
@@ -138,7 +141,7 @@ def budget_effort(tokens) -> dict:
     low, up to 8192 medium, else high."""
     try:
         n = int(tokens)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {}
     return {"reasoning_effort": "low" if n <= 2048 else "medium" if n <= 8192 else "high"}
 
@@ -239,11 +242,10 @@ def _parts_of(content):
             items.append({"type": "image", "source": _image_source(part)})
         elif part.get("type") in VIDEO_PARTS:
             items.append(_video_item(part))
-        elif part.get("type") in ("text", "input_text", None) and "text" in part:
-            text = part.get("text")
-            if text is not None and not isinstance(text, str):
-                raise ValueError("content text must be a string")
-            items.append({"type": "text", "text": text or ""})
+        elif part.get("type") not in ("text", "input_text", None) or "text" in part:
+            text = _text_of(part)
+            if "text" in part:
+                items.append({"type": "text", "text": text})
     return items
 
 
@@ -804,7 +806,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if not isinstance(block, dict):
                 raise ValueError("message content blocks must be objects")
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
+            if kind in ("text", "input_text", None, "document", *IMAGE_PARTS, *VIDEO_PARTS, *AUDIO_PARTS):
                 parts.append(block)
             elif kind == "thinking":
                 thought = block.get("thinking")
