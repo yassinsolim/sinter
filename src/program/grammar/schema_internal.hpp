@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -113,9 +114,40 @@ struct SchemaDocument {
     std::map<std::string, SchemaPtr> refs;
 };
 
-/// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null).
+/// What one grammar's schemas may cost. A client writes them, and $ref, type lists and allOf can repeat a part of them
+/// without bound. Shared by everything built for one grammar; passing a limit throws std::runtime_error.
+struct SchemaBudget {
+    static constexpr size_t kMaxSteps = 100000;   ///< nodes built and converted, and their longer texts
+    static constexpr int kMaxDepth = 400;         ///< levels of recursion, within a 1 MB stack
+    size_t steps = 0;
+    int depth = 0;
+
+    bool spend(size_t n) { return (steps += n) <= kMaxSteps; }
+    void charge(size_t n) {
+        if (!spend(n)) throw std::runtime_error("the schema is too large");
+    }
+
+    /// One level of a recursive builder, which costs `n` steps.
+    class Level {
+        SchemaBudget& budget_;
+
+    public:
+        explicit Level(SchemaBudget& budget, size_t n = 1) : budget_(budget) {
+            budget.charge(n);
+            if (budget.depth >= kMaxDepth) throw std::runtime_error("the schema nests too deeply");
+            ++budget.depth;
+        }
+        ~Level() { --budget_.depth; }
+        Level(const Level&) = delete;
+        Level& operator=(const Level&) = delete;
+    };
+};
+
+/// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null),
+/// `budget` what the grammar it is for has left (its own when null).
 /// Throws std::runtime_error with llama.cpp's message when the schema is outside the supported subset.
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr);
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root = nullptr,
+                                     SchemaBudget* budget = nullptr);
 
 /// GBNF text for a literal string, quoted and escaped.
 std::string gbnf_format_literal(const std::string& literal);
@@ -137,6 +169,8 @@ public:
     /// Throws std::invalid_argument when the schema produced errors.
     void check_errors();
     std::string format_grammar() const;
+    /// The budget add_schema() draws on.
+    SchemaBudget& budget();
 
 private:
     struct Impl;

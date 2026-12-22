@@ -236,14 +236,16 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         lock_rest(0);
         return p;
     }
-    const cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
+    cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
     if (e == cudaSuccess) {
         if (device == nullptr) {
             p.registered_bytes = register_bytes;
             return p;
         }
         void* alias = nullptr;
-        if (cudaHostGetDevicePointer(&alias, base, 0) == cudaSuccess && alias != nullptr) {
+        e = cudaHostGetDevicePointer(&alias, base, 0);
+        if (e == cudaSuccess && alias == nullptr) e = cudaErrorInvalidValue;
+        if (e == cudaSuccess) {
             *device = (const uint8_t*) alias;
             p.registered_bytes = register_bytes;
             return p;

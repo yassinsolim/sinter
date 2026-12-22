@@ -102,6 +102,8 @@ using namespace schema_convert_detail;
 struct SchemaConverter::Impl {
     bool dotall;
     std::map<std::string, std::string> rules;
+    std::vector<std::string> added;   // the names add_rule() created, in order
+    SchemaBudget budget;
     std::unordered_map<const SchemaNode*, std::string> ref_rule_names;
     std::unordered_set<std::string> reserved_ref_names;
     std::vector<std::string> errors;
@@ -134,7 +136,11 @@ struct SchemaConverter::Impl {
                                   const SchemaNode* additional_properties, bool in_order = false,
                                   bool any_order = false);
 
-    static std::string generate_constant_rule(const JsonValue& value) { return gbnf_format_literal(value.dump()); }
+    std::string generate_constant_rule(const JsonValue& value) {
+        const std::string text = value.dump();
+        budget.charge(1 + text.size() / 32);
+        return gbnf_format_literal(text);
+    }
     std::string visit_primitive(const std::string& rule_name, const std::string& type);
     std::string visit_all_of(const SchemaNode& schema, const std::string& name, const std::string& rule_name);
     std::string visit(const SchemaNode& schema, const std::string& name);

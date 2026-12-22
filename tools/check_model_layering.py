@@ -8,6 +8,12 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "inkling2", "ernie55", "glm5next")
 NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+# One model's own files that sit beside a GPU backend instead of in src/models, by the model that owns them. The name
+# and width checks skip them as they skip src/models, and shared code may not include their headers.
+MODEL_FILES = {
+    "src/gpu/metal/qwen4_metal_engine.cpp": "qwen4exp",
+    "src/gpu/metal/qwen4_metal_engine.hpp": "qwen4exp",
+}
 status = 0
 
 
@@ -66,9 +72,20 @@ for name, words in statements(text, "target_link_libraries"):
     fail("target " + name + " links another model's library", bad)
 
 tracked = subprocess.check_output(["git", "ls-files", "src", "include"], cwd=ROOT, text=True).split()
+fail("MODEL_FILES lists a file that is not tracked", [f for f in MODEL_FILES if f not in tracked])
+own_headers = {f.rsplit("/", 1)[-1] for f in MODEL_FILES if f.endswith(".hpp")}
 hits = []
 for f in tracked:
-    if f.startswith(("src/models/", "include/basalt/models/")) or not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc")):
+    if f in MODEL_FILES or not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc", ".mm")):
+        continue
+    for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        m = re.match(r'\s*#\s*include\s*["<]([^">]+)[">]', line)
+        if m and m.group(1).rsplit("/", 1)[-1] in own_headers:
+            hits.append(f"{f}:{n}: {line.strip()[:100]}")
+fail("shared code includes a model's own header", hits)
+hits = []
+for f in tracked:
+    if f in MODEL_FILES or f.startswith(("src/models/", "include/basalt/models/")) or not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc")):
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if NAMES.search(line):
@@ -93,7 +110,7 @@ WIDTH_OK = {
 }
 hits = []
 for f in tracked:
-    if f.startswith(("src/models/", "include/basalt/models/", "include/basalt/ggml/", "src/kernels/cpu/ggml/")) or f in WIDTH_OK:
+    if f in MODEL_FILES or f in WIDTH_OK or f.startswith(("src/models/", "include/basalt/models/", "include/basalt/ggml/", "src/kernels/cpu/ggml/")):
         continue
     if not f.endswith((".cpp", ".hpp", ".cu", ".cuh", ".h", ".inc")):
         continue

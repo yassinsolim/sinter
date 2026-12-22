@@ -224,16 +224,16 @@ std::vector<std::string> string_choice_union(const JsonValue& schema) {
 
 // Splits plain-string branches out of a parameter schema for tool forms whose text and JSON delimiters differ.
 // Sets `has_text` when at least one unconstrained string branch is found, and returns true with `out` holding
-// the remaining non-text JSON branches (false when no JSON branch remains).
+// the remaining non-text JSON branches (false when no JSON branch remains). What is past the budget stays unsplit.
 bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has_text, JsonValue& out,
-                         std::set<const JsonValue*>& visiting, int depth) {
+                         std::set<const JsonValue*>& visiting, SchemaBudget& budget, int depth) {
     if (!node) return false;
     if (node->is(Type::Bool)) {
         if (!node->b) return false;
         out = *node;
         return true;
     }
-    if (!node->is(Type::Object) || depth > 16 || !visiting.insert(node).second) {
+    if (!node->is(Type::Object) || depth > 16 || !budget.spend(1) || !visiting.insert(node).second) {
         out = *node;
         return true;
     }
@@ -251,7 +251,7 @@ bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has
         }
         bool sub_text = false;
         JsonValue sub_out;
-        const bool sub_rest = split_text_branches(target, root, sub_text, sub_out, visiting, depth + 1);
+        const bool sub_rest = split_text_branches(target, root, sub_text, sub_out, visiting, budget, depth + 1);
         if (!sub_text) {
             out = *node;   // keep original $ref untouched (preserves recursive $refs)
             return sub_rest;
@@ -311,7 +311,7 @@ bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has
             std::vector<JsonValue> kept;
             for (const JsonValue& b : u->items) {
                 JsonValue branch_out;
-                if (split_text_branches(&b, root, any_text, branch_out, visiting, depth + 1))
+                if (split_text_branches(&b, root, any_text, branch_out, visiting, budget, depth + 1))
                     kept.push_back(std::move(branch_out));
             }
             if (any_text) has_text = true;
@@ -328,7 +328,7 @@ bool split_text_branches(const JsonValue* node, const JsonValue* root, bool& has
             return true;
         }
         if (const JsonValue* a = node->get("allOf"); a && a->is(Type::Array) && a->items.size() == 1) {
-            return split_text_branches(&a->items[0], root, has_text, out, visiting, depth + 1);
+            return split_text_branches(&a->items[0], root, has_text, out, visiting, budget, depth + 1);
         }
     }
 
@@ -378,15 +378,16 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag) {
     return "free-text-0";
 }
 
-// The object variants of a oneOf/anyOf union, nested unions flattened.
-void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<const JsonValue*>& out, int depth) {
+// The object variants of a oneOf/anyOf union, nested unions flattened and each variant listed once.
+void collect_variants(const JsonValue* root, const JsonValue* s, std::vector<const JsonValue*>& out,
+                      std::set<const JsonValue*>& seen, int depth) {
     s = deref(root, s);
-    if (!s || !s->is(Type::Object) || depth > 8) return;
+    if (!s || !s->is(Type::Object) || depth > 64 || !seen.insert(s).second) return;
     bool is_union = false;
     for (const char* k : {"oneOf", "anyOf"}) {
         if (const JsonValue* u = s->get(k); u && u->is(Type::Array)) {
             is_union = true;
-            for (const JsonValue& alt : u->items) collect_variants(root, &alt, out, depth + 1);
+            for (const JsonValue& alt : u->items) collect_variants(root, &alt, out, seen, depth + 1);
         }
     }
     const JsonValue* p = s->get("properties");
@@ -439,9 +440,10 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     if (!params || !params->is(Type::Object)) return false;
     if (const JsonValue* p = params->get("properties"); p && p->is(Type::Object) && !p->members.empty()) return false;
     std::vector<const JsonValue*> variants;
+    std::set<const JsonValue*> seen;
     for (const char* k : {"oneOf", "anyOf"}) {
         if (const JsonValue* u = params->get(k); u && u->is(Type::Array))
-            for (const JsonValue& alt : u->items) collect_variants(params, &alt, variants, 0);
+            for (const JsonValue& alt : u->items) collect_variants(params, &alt, variants, seen, 0);
     }
     if (variants.empty()) return false;
 
@@ -552,7 +554,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             const JsonValue* schema = params && params->is(Type::Object) ? params : &any;
             std::string args;
             try {
-                SchemaDocument d = build_schema_document(*schema);
+                SchemaDocument d = build_schema_document(*schema, nullptr, &c.budget());
                 if (form.sorted_args && d.root->kind == SchemaNode::Object) {
                     std::stable_sort(d.root->properties.begin(), d.root->properties.end(),
                                      [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
@@ -618,7 +620,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 } else if (split_mids) {
                     bool has_text = false;
                     std::set<const JsonValue*> visiting;
-                    const bool has_rest = split_text_branches(ps, params, has_text, json_rest, visiting, 0);
+                    const bool has_rest = split_text_branches(ps, params, has_text, json_rest, visiting, c.budget(), 0);
                     if (has_text && !has_rest) {
                         raw = true;
                     } else if (has_text && has_rest) {
@@ -646,7 +648,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 if (!raw) {
                     try {
-                        SchemaDocument d = build_schema_document(*json_schema, params);
+                        SchemaDocument d = build_schema_document(*json_schema, params, &c.budget());
                         mark_any_order(d);
                         value = c.add_schema(fn_id + "-" + m.first + (mixed_split ? "-json" : ""), *d.root);
                     } catch (const std::exception& e) {
@@ -687,7 +689,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             if (split_mids) {
                 bool has_text = false;
                 std::set<const JsonValue*> visiting;
-                const bool has_rest = split_text_branches(addl, params, has_text, extra_rest, visiting, 0);
+                const bool has_rest = split_text_branches(addl, params, has_text, extra_rest, visiting, c.budget(), 0);
                 if (has_text && !has_rest) {
                     extra_raw = true;
                 } else if (has_text && has_rest) {
@@ -699,7 +701,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             }
             if (extra && !extra_raw) {
                 try {
-                    SchemaDocument d = build_schema_document(*extra_schema, params);
+                    SchemaDocument d = build_schema_document(*extra_schema, params, &c.budget());
                     mark_any_order(d);
                     extra_value = c.add_schema(fn_id + "-extra", *d.root);
                 } catch (const std::exception& e) {
@@ -813,7 +815,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         JsonValue answer;
         if (!read_json(opt.answer_schema, answer, err)) return "";
         try {
-            SchemaDocument d = build_schema_document(answer);
+            SchemaDocument d = build_schema_document(answer, nullptr, &c.budget());
             root = "(" + root + ") | " + c.add_schema("answer", *d.root);
         } catch (const std::exception& e) {
             err = std::string("schema: ") + e.what();

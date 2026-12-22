@@ -9,6 +9,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/weights.hpp"
 #include "basalt/log.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -18,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -214,6 +216,71 @@ void ram_table_shared(const TestFile& f) {
           "ram table shared: attacher reads the exact file bytes");
     attacher.close();
     owner.close();
+}
+
+// A table's file replaced by one of the same size: a later open reads the new file instead of sharing the old bytes.
+void ram_table_shared_replaced() {
+    const std::string path = (std::filesystem::current_path() / "loader_test_replaced.bin").string();
+    const uint64_t bytes = 1 << 20;
+    const auto write = [&](char fill) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << std::string((size_t) bytes, fill);
+    };
+    const std::string group = "loader-test-replaced-" + std::to_string((unsigned long long) (uintptr_t) &path);
+    std::string err;
+    write('A');
+    const auto written = std::filesystem::last_write_time(path);
+    RamTable first, second;
+    LoadPlan first_plan, second_plan;
+    Loader loader;
+    check(first.open_shared(path, 0, bytes, RamTable::kNgramPart, first_plan, group, err) && loader.run(first_plan, err),
+          "ram table replaced: the first file is read");
+    write('B');
+    std::filesystem::last_write_time(path, written + std::chrono::seconds(10));
+    check(second.open_shared(path, 0, bytes, RamTable::kNgramPart, second_plan, group, err) && !second.attached() &&
+              loader.run(second_plan, err),
+          "ram table replaced: the new file is not served from the old one's table");
+    check(second.data() != nullptr && second.data()[0] == 'B' && second.data()[bytes - 1] == 'B',
+          "ram table replaced: the new file's bytes");
+    second.close();
+    first.close();
+    std::filesystem::remove(path);
+}
+
+// The dense index's rows: a copied row whose byte counts disagree with each other or with its shape, and a row that
+// names no file, are refused before anything is queued.  Only the plan is built, so no device is needed.
+void weight_index_rows() {
+    const std::string index = (std::filesystem::current_path() / "loader_test_index.txt").string();
+    const std::string data = (std::filesystem::current_path() / "loader_test_dense.bin").string();
+    std::ofstream(data, std::ios::binary) << std::string(65536, 'x');
+    std::vector<uint8_t> arena(8192);
+    // file, kind, source bytes, bytes in the arena, elements
+    const auto load = [&](int file, int kind, uint64_t src, uint64_t dst, uint64_t elems) {
+        std::ofstream(index, std::ios::binary)
+            << "# align 256 pool 8192 tensors 1\n"
+            << "w " << file << ' ' << kind << " 0 " << src << " 0 " << dst << ' ' << elems << " 0 0 0 1 0 0 0 0 0 0 0\n";
+        PackFiles pack;
+        pack.index = FileRange(index);
+        pack.files[0] = FileRange(data);
+        WeightTable table;
+        LoadPlan plan;
+        plan.file(index);   // a start's plan holds other files before the dense section's
+        std::string err;
+        const bool ok = table.load(pack, arena.data(), arena.size(), err, nullptr, false, &plan);
+        check(ok || (!err.empty() && plan.items().empty()), "weight index: a refusal says why and queues nothing");
+        return ok;
+    };
+    check(load(0, 2, 4096, 4096, 1024), "weight index: an F32 row");
+    check(load(0, 4, 2048, 2048, 1024), "weight index: a BF16 row");
+    check(load(0, 5, 2048, 2048, 1024), "weight index: an F16 row");
+    check(load(0, 1, 4096, 2048, 1024), "weight index: a BF16 row held in F32");
+    check(load(0, 0, 4096, 4096, 7), "weight index: a verbatim row's bytes are its type's");
+    check(!load(0, 0, 65536, 4096, 1024), "weight index: a copy larger than its tensor is refused");
+    check(!load(0, 2, 1024, 4096, 1024), "weight index: a copy that leaves part of its tensor unwritten is refused");
+    check(!load(0, 2, 16, 16, 1024), "weight index: an F32 row smaller than its shape is refused");
+    check(!load(0, 4, 4096, 4096, 1024), "weight index: a BF16 row larger than its shape is refused");
+    check(!load(-1, 2, 4096, 4096, 1024), "weight index: a row that names file -1 is refused");
+    std::filesystem::remove(index);
+    std::filesystem::remove(data);
 }
 
 void conversions(const TestFile& f) {
@@ -622,6 +689,8 @@ int main() {
     shares_by_target();
     ram_table(f);
     ram_table_shared(f);
+    ram_table_shared_replaced();
+    weight_index_rows();
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);

@@ -250,6 +250,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
     for (const auto& s : strings) {
         std::string q = JsonValue::quote(s);
         encoded.push_back(q.substr(1, q.size() - 2));
+        budget.charge(q.size() / 32);
     }
     Trie trie(encoded);
 
@@ -274,6 +275,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
 
     out << "[\"] ( ";
     std::function<void(size_t, bool, int)> walk = [&](size_t idx, bool after_bs, int hex_rem) {
+        const SchemaBudget::Level level(budget, 0);   // one per character of a string
         const auto& node = trie.nodes[idx];
         std::string rejects;
         bool has_backslash_child = false;
@@ -366,7 +368,7 @@ std::string SchemaConverter::Impl::resolve_ref(const SchemaNode& schema) {
         int suffix = 0;
         while (rules.find(base + std::to_string(suffix)) != rules.end() ||
                reserved_ref_names.count(base + std::to_string(suffix))) {
-            ++suffix;
+            if (++suffix % 16 == 0) budget.charge(1);
         }
         chosen = base + std::to_string(suffix);
     }

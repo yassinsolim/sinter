@@ -91,14 +91,18 @@ std::string SchemaConverter::Impl::excl_prim(const std::string& name) {
 
 std::string SchemaConverter::Impl::add_rule(const std::string& name, const std::string& rule) {
     std::string esc_name = sanitize(name);
-    if (rules.find(esc_name) == rules.end() || rules[esc_name] == rule) {
-        rules[esc_name] = rule;
-        return esc_name;
-    }
+    const auto place = [&](const std::string& key) {
+        const auto [it, inserted] = rules.try_emplace(key, rule);
+        if (inserted) added.push_back(key);
+        return inserted || it->second == rule;
+    };
+    if (place(esc_name)) return esc_name;
     int i = 0;
-    while (rules.find(esc_name + std::to_string(i)) != rules.end() && rules[esc_name + std::to_string(i)] != rule) i++;
-    std::string key = esc_name + std::to_string(i);
-    rules[key] = rule;
+    std::string key = esc_name + "0";
+    while (!place(key)) {
+        if (++i % 16 == 0) budget.charge(1);
+        key = esc_name + std::to_string(i);
+    }
     return key;
 }
 
@@ -133,15 +137,18 @@ std::string SchemaConverter::Impl::generate_union_rule(const std::string& name, 
 }
 
 std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, const std::string& name) {
-    auto rules_snapshot = rules;
+    const size_t before = added.size();
+    const auto take_back = [&] {
+        for (; added.size() > before; added.pop_back()) rules.erase(added.back());
+    };
     try {
         return pattern_to_rule(pattern, name);
     } catch (const unsupported_pattern& err) {
-        rules = std::move(rules_snapshot);
+        take_back();
         warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {
-        rules = std::move(rules_snapshot);
+        take_back();
         errors.push_back("Invalid pattern " + pattern + ": " + err.what());
         return "";
     }
@@ -227,6 +234,8 @@ std::string SchemaConverter::format_grammar() const {
     for (const auto& kv : impl_->rules) ss << kv.first << " ::= " << kv.second << '\n';
     return ss.str();
 }
+
+SchemaBudget& SchemaConverter::budget() { return impl_->budget; }
 
 std::string schema_document_to_gbnf(const SchemaDocument& doc) {
     SchemaConverter converter(false);
