@@ -86,14 +86,7 @@ class GlmParser:
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = "".join(self._raw_parts).strip("\n")
-        if self.schema and self.schema.get("type") != "string":
-            try:
-                value = json.loads(text)
-            except ValueError:
-                value = text                      # the model wrote a number or object the schema type cannot parse
-        else:
-            value = text
+        value = frontend._decode_param("".join(self._raw_parts), self.schema)
         self.args[self.key] = value
         self._frag(out, self.key, value)
         self.key, self.schema, self._raw_parts = "", None, []
@@ -264,7 +257,7 @@ class GlmParser:
             pass
         if self.state == "call":
             self.call, self.args, self.key, self._raw_parts = None, {}, "", []
-            self.state = "content"
+            self.buf, self.state = "", "content"
         if self.buf:
             self._emit(out, len(self.buf))
         return out

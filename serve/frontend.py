@@ -25,7 +25,7 @@ from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_
                               THINK_END, THINK_QUOTE_WINDOW, Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS,
                               _QUOTED_OPEN, _closes_again, _decode_param, _deref, _full_close_end, _hold_prefixes,
                               _is_string_choice_union, _param_end_info, _tail, _text_kinds, _tool_properties,
-                              _union_variants, call_end, forced_call, hold_back, param_end, parse_tool_call,
+                              _union_variants, call_end, forced_call, hold_back, load_json, param_end, parse_tool_call,
                               tool_choice_of)
 
 
@@ -711,7 +711,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                     # the template as written, beside the client's error result, so the model sees what it sent
                     try:
                         args = json.loads(args) if args.strip() else {}
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         pass
                 calls.append(_checked_tool_call(
                     {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},

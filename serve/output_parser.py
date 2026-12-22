@@ -6,7 +6,7 @@ import re
 
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
                               ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
+                              _tail, _text_kinds, _tool_properties, call_end, hold_back, load_json, parse_tool_call)
 
 
 class JsonPrefix:
@@ -86,7 +86,7 @@ class JsonPrefix:
                 i = j
                 if i < n:               # the word ended: a whole number or literal is a value
                     try:
-                        json.loads(self.word)
+                        load_json(self.word)
                         self._after_value(base + i)
                     except ValueError:
                         self.state = "bad"
@@ -492,6 +492,8 @@ class OutputParser(CodeTracker):
                                                   close=self.call_close, opener=self.call_open)
                                   if PARAM_END in rest else (-1, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
+                if final and end == -1:          # never closed: the call's own end is not the value's
+                    rest = rest.removesuffix(self.call_close)
                 if end >= 0:
                     value = rest[:end]
                     if value.endswith("\n"):
@@ -559,7 +561,8 @@ class OutputParser(CodeTracker):
         if self.ss == "str":
             tail += '"'
         elif self.ss == "raw":
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            tail += json.dumps(_decode_param(self.buf[self.sp:].removesuffix(self.call_close).strip("\n"),
+                                             self.sdeclared.get(self.spname)), ensure_ascii=False)
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
