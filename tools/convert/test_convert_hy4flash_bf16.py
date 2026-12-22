@@ -313,6 +313,11 @@ class Hy4FlashBf16Test(unittest.TestCase):
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
 
+    def test_a_pool_that_cannot_start_leaves_no_staging_file(self):
+        with self.assertRaises(ValueError):
+            convert.convert_bf16(self.args(workers=0))
+        self.assertEqual(list(self.t.glob(".*.partial")), [])
+
     def test_dry_run_writes_nothing_and_sizes_match_a_real_build(self):
         convert.convert_bf16(self.args(dry_run=True))
         self.assertFalse((self.t / "out.basalt").exists())
