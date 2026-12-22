@@ -676,6 +676,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     try:
         for k in range(1, len(paths)):
             dsts[k] = open(paths[k], "r+b", buffering=0)
+            dsts[k].truncate(plan.sizes[k])         # an empty last section writes nothing, so the size is set here
         src.seek(0, os.SEEK_END)
         cut = src.tell()
         for name in sorted(moved, key=lambda x: -src_off[x]):

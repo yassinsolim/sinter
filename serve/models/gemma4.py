@@ -12,8 +12,9 @@ The call grammar follows the Gemma 4 tool parsers of vLLM (Apache-2.0) and llama
 from __future__ import annotations
 
 import json
-from json.encoder import encode_basestring as _encode_json_str
+import math
 import re
+from json.encoder import encode_basestring as _encode_json_str
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -35,6 +36,7 @@ IMAGE_END = "<image|>"
 OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOSE, "<|tool>", "<tool|>", CALL, CALL_END,
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
+_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _WORDS = {"true": True, "false": False, "null": None}
 
@@ -58,12 +60,25 @@ def _skip_ws(s: str, i: int) -> int:
 
 def _json_str(s: str, i: int):
     """Parse a JSON double-quoted string at `s[i:]`, returning (value, end) or None if incomplete."""
-    try:
-        return json.JSONDecoder().raw_decode(s, i)
-    except json.JSONDecodeError as e:
-        if e.pos >= len(s) or "Unterminated string" in e.msg:
+    m = _JSON_STRING.match(s, i)
+    return (frontend.load_json(m.group()), m.end()) if m else None
+
+
+def _key(s: str, i: int):
+    """(key, index after its colon) of the object key at `s[i:]`: quoted either way or bare. None while it may still
+    arrive; a ValueError when no colon follows it."""
+    if s.startswith(QUOTE, i) or s.startswith('"', i):
+        r = _value(s, i)
+        if r is None:
             return None
-        raise ValueError(f"invalid JSON string: {e.msg}") from e
+        key, j = r[0], _skip_ws(s, r[1])
+        if j >= len(s):
+            return None
+        if s[j] != ":":
+            raise ValueError("an object key is not followed by :")
+        return key, j + 1
+    j = _colon(s, i)
+    return None if j is None else (s[i:j].strip(), j + 1)
 
 
 def _value(s: str, i: int):
@@ -104,27 +119,11 @@ def _value(s: str, i: int):
                 return None
             if s[pos] == "}":
                 return obj, pos + 1
-            if s.startswith(QUOTE, pos):
-                j = s.find(QUOTE, pos + len(QUOTE))
-                if j < 0:
-                    return None
-                key, pos = s[pos + len(QUOTE):j], j + len(QUOTE)
-            elif s[pos] == '"':
-                r = _json_str(s, pos)
-                if r is None:
-                    return None
-                key, pos = r
-            else:
-                j = _colon(s, pos)
-                if j is None:
-                    return None
-                key, pos = s[pos:j].strip(), j
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
+            r = _key(s, pos)
+            if r is None:
                 return None
-            if s[pos] != ":":
-                raise ValueError("an object key is not followed by :")
-            r = _value(s, pos + 1)
+            key, pos = r
+            r = _value(s, pos)
             if r is None:
                 return None
             obj[key], pos = r
@@ -142,7 +141,10 @@ def _value(s: str, i: int):
     if raw in _WORDS:
         return _WORDS[raw], min(ends)
     if _NUMBER.fullmatch(raw):
-        return (float(raw) if any(c in raw for c in ".eE") else int(raw)), min(ends)
+        if not any(c in raw for c in ".eE"):
+            return int(raw), min(ends)
+        value = float(raw)
+        return (value if math.isfinite(value) else raw), min(ends)      # one out of range stays as written
     raise ValueError(f"{raw!r} is no value")
 
 
@@ -273,31 +275,21 @@ class Gemma4Parser:
                 self._end(out)
             return True
         if sub == "key":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith("}"):
                 self.buf = self.buf[1:]
                 self._end(out)
                 return True
-            if self.buf.startswith(QUOTE):
-                j = self.buf.find(QUOTE, len(QUOTE))
-                colon = j + len(QUOTE)
-                if j < 0 or colon >= len(self.buf):
-                    return False
-                key = self.buf[len(QUOTE):j]
-            elif QUOTE.startswith(self.buf):
-                return False
-            else:
-                try:
-                    colon = _colon(self.buf, 0)
-                except ValueError:
-                    self._close(out)
-                    return True
-                if colon is None:
-                    return False
-                key = self.buf[:colon]
-            if self.buf[colon] != ":":
+            try:
+                r = _key(self.buf, 0)
+            except ValueError:
                 self._close(out)
                 return True
-            self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
+            if r is None:
+                return False
+            self.key, self.buf, self.sub = r[0], self.buf[r[1]:], "value"
             return True
         if sub == "value":
             if self.buf.startswith(QUOTE):
@@ -310,7 +302,7 @@ class Gemma4Parser:
                 return False
             try:
                 r = _value(self.buf, 0)
-            except ValueError:
+            except (ValueError, RecursionError):
                 self._close(out)
                 return True
             if r is None:
@@ -338,6 +330,7 @@ class Gemma4Parser:
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
+            self.buf = self.buf.lstrip()
             if not self.buf:
                 return False
             if self.buf[0] == ",":

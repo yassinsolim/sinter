@@ -188,13 +188,13 @@ class Refusals(unittest.TestCase):
 
 
 FAKE = r'''
-import sys
+import re, sys
 print("INFO engine=fake context=4096", flush=True)
 print("VIDEO on FFmpeg 8 (libavformat 62.3.100) from /lib/libavformat.so.62", flush=True)
 print("READY 4096 stop", flush=True)
 for raw in sys.stdin:
     if raw.startswith("ENCV "):
-        w = raw.split()
+        w = [re.sub(r"\\(.)", r"\1", q) if q else p for q, p in re.findall(r'"((?:\\.|[^"\\])*)"|(\S+)', raw)]
         if "bad" in w[1]:
             print("ENC ERR FFmpeg cannot open the video: Invalid data found when processing input", flush=True)
         else:
@@ -218,6 +218,10 @@ class EngineVideo(unittest.TestCase):
                 self.assertEqual(engine.video, "on FFmpeg 8 (libavformat 62.3.100) from /lib/libavformat.so.62")
                 line = engine.encode_video(Path(d) / "a.mp4", Path(d) / "a.sve")
                 self.assertEqual(video_rows(line), VideoRows(3, 6, [0.3, 1.5, 2.4]))   # the reference's doubles
+                spaced = Path(d) / "my clips"
+                spaced.mkdir()
+                self.assertEqual(engine.encode_video(spaced / "a.mp4", spaced / "a.sve", "fps=2"), line)
+                self.assertTrue((spaced / "a.sve").exists())
                 with self.assertRaisesRegex(ValueError, "the video could not be read: FFmpeg cannot open"):
                     engine.encode_video(Path(d) / "bad.mp4", Path(d) / "b.sve")
                 engine.close()

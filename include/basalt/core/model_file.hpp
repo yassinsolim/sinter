@@ -50,8 +50,8 @@ bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err)
 /// Reads `n` bytes at `off` inside the range into `dst` (bounds-checked against a bounded range).
 bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std::string& err);
 
-/// A parsed JSON value.  Integers keep their exact value; an array keeps its first `kJsonArrayKeep` items and its
-/// full length in `count` (the source GGUF's tokenizer arrays are large and nothing reads past a sample).
+/// A parsed JSON value.  Integers keep their exact value; an array keeps its first items (`parse_json`'s `array_keep`)
+/// and its full length in `count` (the source GGUF's tokenizer arrays are large and nothing reads past a sample).
 struct Json {
     enum class Type { Null, Bool, Int, Float, String, Array, Object };
     static constexpr size_t kJsonArrayKeep = 64;
@@ -61,7 +61,7 @@ struct Json {
     uint64_t u = 0;            ///< Int: magnitude
     double f = 0;              ///< Float
     std::string s;
-    std::vector<Json> items;   ///< Array (first kJsonArrayKeep)
+    std::vector<Json> items;   ///< Array (the items kept)
     uint64_t count = 0;        ///< Array: the real length
     std::map<std::string, Json> members;
 
@@ -76,8 +76,8 @@ struct Json {
     uint64_t u64() const { return u; }
 };
 
-/// Parses `text`.  False with `err` (and the position) on a syntax error.
-bool parse_json(const char* text, size_t n, Json& out, std::string& err);
+/// Parses `text`, keeping `array_keep` items of each array.  False with `err` (and the position) on a syntax error.
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, size_t array_keep = Json::kJsonArrayKeep);
 
 class ModelFile {
 public:

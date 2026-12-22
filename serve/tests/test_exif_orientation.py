@@ -1,4 +1,5 @@
-"""A phone JPEG stored turned (EXIF Orientation 6 or 8) is turned upright before the vision encoder reads it."""
+"""What the vision encoder reads: a phone JPEG stored turned (EXIF Orientation 6 or 8) turned upright, and 16-bit gray
+scaled to 8 bits, not cut off at 255."""
 import io
 import unittest
 
@@ -41,6 +42,14 @@ class ExifOrientation(unittest.TestCase):
     def test_a_broken_jpeg_is_left_as_it_was_sent(self):
         data = b"\xff\xd8\xff" + b"not a jpeg"
         self.assertEqual(Vision.normalize(data), data)
+
+    def test_16_bit_gray_keeps_its_shades(self):
+        ramp = Image.new("I;16", (256, 1))
+        ramp.putdata([v * 257 for v in range(256)])
+        out = io.BytesIO()
+        ramp.save(out, format="TIFF")
+        shades = Image.open(io.BytesIO(Vision.normalize(out.getvalue()))).getchannel(0).tobytes()
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(shades, range(256))), 1)
 
 
 if __name__ == "__main__":

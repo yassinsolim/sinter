@@ -64,15 +64,6 @@ class DeepseekTemplate:
         return text
 
 
-def _value(text: str, is_string: bool):
-    if is_string:
-        return text
-    try:
-        return json.loads(text)
-    except ValueError:
-        return text
-
-
 class DeepseekParser:
     """Incremental parser of the model's text. `state` is "reasoning", "content" or "call"; text is held back
     while it may still be the start of a marker."""
@@ -171,7 +162,7 @@ class DeepseekParser:
                     self._pvalue_parts.append(text)
                 pvalue = "".join(self._pvalue_parts)
                 self._pvalue_parts = []
-                self.args[self.pname] = _value(pvalue, self.pstring)
+                self.args[self.pname] = pvalue if self.pstring else frontend._decode_param(pvalue, None)
                 if self.stream_tools:
                     if self.pstring:
                         self._args(out, _encode_str(text)[1:-1] + '"')

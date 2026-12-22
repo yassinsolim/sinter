@@ -87,9 +87,9 @@ VERDICT_ORDER = ["merge", "merge_with_changes", "product_decision", "needs_revie
 def split_files(diff):
     """[(path, text)] for each `diff --git` block."""
     out, cur = [], None
-    for line in diff.splitlines(keepends=True):
+    for line in re.findall(r"[^\n]*\n|[^\n]+", diff):       # not splitlines: a form feed in a line does not end it
         if line.startswith("diff --git "):
-            m = re.match(r"diff --git a/(.*?) b/(.*)$", line.rstrip("\n"))
+            m = re.match(r"diff --git a/(.*?) b/(.*)$", line.rstrip("\r\n"))
             cur = [m.group(2) if m else line.split()[-1], []]
             out.append(cur)
         if cur is not None:
@@ -100,7 +100,7 @@ def split_files(diff):
 def annotate(text, limit):
     """Prefix added and context lines with their new-file line number; stop at a hunk boundary past limit chars."""
     out, n, size, cut = [], 0, 0, False
-    for line in text.splitlines():
+    for line in re.split(r"\r?\n", text.removesuffix("\n")):
         if line.startswith("@@"):
             if size > limit:
                 cut = True

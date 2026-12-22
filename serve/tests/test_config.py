@@ -178,6 +178,15 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
 
+    def test_a_vision_exe_is_relative_to_the_file(self):
+        for where in ("engine", "models"):
+            with self.subTest(where=where):
+                obj = {"models": [{"model": "m.basalt"}]}
+                (obj["models"][0] if where == "models" else obj.setdefault("engine", {}))["vision-exe"] = "bin/enc"
+                p = conf(obj)
+                (parsed, *_), = model_settings(build_parser(), ["--config", p])
+                self.assertEqual(Path(parsed.vision_exe), Path(os.path.abspath(p)).parent / "bin" / "enc")
+
     @posix_only
     def test_paths_are_relative_to_the_name_not_a_symlink_target(self):
         # a config reached through a symlink (a Hugging Face cache snapshot, say): its relative paths resolve beside
@@ -703,7 +712,7 @@ class EveryOption(unittest.TestCase):
             return 0.5 if SAMPLING_KEYS[act.dest][0] is float else 7
         # a path the config file resolves against its own directory: absolute in this platform's own form, so the
         # resolution leaves it as it is
-        return str(Path(TMP.name) / "x") if act.dest in ("model", "tokenizer", "image_dir") else "x"
+        return str(Path(TMP.name) / "x") if act.dest in ("model", "tokenizer", "image_dir", "vision_exe") else "x"
 
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()

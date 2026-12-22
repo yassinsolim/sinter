@@ -104,6 +104,7 @@ class RequestLines(unittest.TestCase):
                 engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
                 self.addCleanup(engine.close)
                 list(engine.generate([1, 2, 3], 4, {}, threading.Event()))
+                engine.close()                       # before its log's folder goes
             return out.getvalue()
 
     def test_the_done_line_makes_the_request_line_without_a_log(self):
