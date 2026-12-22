@@ -476,7 +476,7 @@ config.doc = {type = "path", default = "none", text = "The config file. Command 
 vision.flag = {value = "MODE|GPU", type = "vision", action = "optional", const = "", default = "off", scope = "entry"}
 vision.help = "image input: off (default), dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card"
 vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", text = "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"}
-vision-exe.flag = {value = "PATH", scope = "entry"}
+vision-exe.flag = {value = "PATH", scope = "entry", path = true}
 vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
 media-cache.flag = {action = "switch", scope = "entry"}

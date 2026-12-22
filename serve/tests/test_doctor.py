@@ -112,13 +112,16 @@ class Settings(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        with HTTPServer(("127.0.0.1", 0), Health) as srv:
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-            port = srv.server_address[1]
-            code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
-            srv.shutdown()
+        with HTTPServer(("127.0.0.1", 0), Health) as srv, HTTPServer(("127.0.0.1", 0), Health) as page:
+            for s in (srv, page):
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+            port, web = srv.server_address[1], page.server_address[1]
+            code, lines = run(self.args("--model", str(self.model), "--port", str(port), "--web-port", str(web)))
+            for s in (srv, page):
+                s.shutdown()
         self.assertEqual(code, 0, lines)
-        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
+        for number in (port, web):
+            self.assertIn(f"basalt doctor: port {number} on 127.0.0.1: this server", lines)
 
     def test_port_held_by_another_http_server_is_a_problem(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -182,6 +185,12 @@ class Settings(unittest.TestCase):
             code, lines = run(self.args("--quiet", "--port", str(free_port()), "--web-port", str(web)))
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(lines, [f"basalt doctor: error: port {web} is in use (--web-port N)"])
+
+    def test_an_address_of_another_machine_is_not_a_busy_port(self):
+        code, lines = run(self.args("--quiet", "--port", "0", "--web-host", "203.0.113.7", "--web-port", str(free_port())))
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertIn("cannot listen on 203.0.113.7", lines[0])
+        self.assertNotIn("in use", lines[0])
 
     def test_split_ports_from_config_are_released(self):
         with socket.socket() as s:

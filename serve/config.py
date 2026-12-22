@@ -120,7 +120,6 @@ class ModelEntry:
     argv: list[str] = field(default_factory=list)
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
-    vision_exe: str | None = None
 
 
 @dataclass
@@ -138,10 +137,8 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
             return ["--vision", vision_mode(value)]
         except ValueError as e:
             raise ValueError(f"{where}.{key}: {e}") from None
-    if name == "vision-exe":                           # custom vision executable path: a string, so the error names the key
-        if not isinstance(value, str):
-            raise ValueError(f"{where}.{key}: expected a string path")
-        return [flag, value]
+    if name == "vision-exe" and not isinstance(value, str):       # the error names the key
+        raise ValueError(f"{where}.{key}: expected a string path")
     if name == "answer-room":                          # auto, or a whole number of tokens as a number or a string
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise ValueError(f'{where}.{key}: "auto" or a whole number of tokens (0 = none), not {value!r}')
@@ -332,10 +329,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
-        vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
-        if vision_exe is not None and not isinstance(vision_exe, str):
-            refuse(ValueError(f'{where}.vision-exe: expected a string path'))
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
+        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words))
     return ConfigFile(server_argv, models)
 
 

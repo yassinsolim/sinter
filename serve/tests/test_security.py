@@ -517,6 +517,8 @@ class ApiKeyForms(unittest.TestCase):
             path = Path(d) / "key.txt"
             path.write_text("s3cret\nnotes\n", encoding="utf-8")
             self.assertEqual(api_key_of(api_key_from_file(str(path))), "s3cret")
+            path.write_bytes(b"\xef\xbb\xbfs3cret\r\n")                   # as some Windows editors save UTF-8
+            self.assertEqual(api_key_of(api_key_from_file(str(path))), "s3cret")
             path.write_text("\ns3cret\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "no key in its first line"):
                 api_key_from_file(str(path))
