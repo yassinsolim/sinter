@@ -214,17 +214,18 @@ class ServiceCore:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
 
-    def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
+    def think_close_keys(self) -> dict:
+        """The engine keys naming the token that ends the thinking, which `thinking_temperature` needs: `</think>` and,
+        for a model that writes the tag in pieces, the ordinary tokens that spell it. Empty in a vocabulary where the
+        tag is no single token."""
         ids = self.tok.encode("</think>", parse_special=True)
-        if not ids:
-            raise ValueError("thinking_temperature: </think> does not encode to any token")
-        return int(ids[-1])
-
-    def think_close_seq(self) -> list[int]:
-        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
-        model that writes the tag with its own pieces rather than one added special token."""
-        return list(self.tok.encode("</think>", parse_special=False))
+        if len(ids) != 1:
+            return {}
+        keys = {"think_close": int(ids[0])}
+        spelled = self.tok.encode("</think>", parse_special=False)
+        if 1 < len(spelled) <= 4:
+            keys["think_close_seq"] = ",".join(str(i) for i in spelled)
+        return keys
 
     @property
     def tok(self):
