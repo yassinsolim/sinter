@@ -242,6 +242,18 @@ void test_fixture_and_scoring(const std::string& tmpdir) {
         CHECK_NEAR(ref16.topk_lp[0], lp10, 1e-3);
         CHECK_NEAR(ref16.leftover[0], 0.1, 1e-3);
     }
+
+    // 5. A shape whose byte count wraps to the stored length is refused
+    {
+        TensorBlob wrapped = make_blob("conv_off", "I32", std::vector<int32_t>{});
+        wrapped.count = size_t(1) << 62;
+        const std::string bad_path = (fs::path(tmpdir) / "ref_wrapped.safetensors").string();
+        CHECK(write_safetensors(bad_path, {wrapped}, ""));
+        Reference bad;
+        err.clear();
+        CHECK(!load_reference(bad_path, bad, err));
+        CHECK(err.find("conv_off") != std::string::npos);
+    }
 }
 
 void test_smoke_and_max_context() {

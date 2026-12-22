@@ -183,6 +183,10 @@ bool read_tensor_bytes(int fd, uint64_t data_base, uint64_t fsize, const std::st
     uint64_t count = 1;
     for (int64_t d : info.shape) {
         if (d < 0) { err = "tensor '" + name + "': negative shape"; return false; }
+        if (d > 0 && count > fsize / static_cast<uint64_t>(d)) {   // more elements than bytes; the product could wrap
+            err = "tensor '" + name + "': shape exceeds file size";
+            return false;
+        }
         count *= static_cast<uint64_t>(d);
     }
     const uint64_t nbytes = info.off_end - info.off_begin;
