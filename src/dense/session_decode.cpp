@@ -11,9 +11,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
     const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
-    bool branch_tree = false;
-    if (use_tree)
-        for (int t = 1; t < T; ++t) branch_tree = branch_tree || h_dtree_.parent[t] != t - 1;
+    const bool branch_tree = use_tree && tree_branches(h_dtree_, T);
     if (use_tree && !core::diagnostics().draft_log.empty()) {
         ++shape_windows_;
         shape_nodes_ += T;
@@ -31,15 +29,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (use_tree) {
         r_draw.drawn_drafts = false;
         if (r.history && r.history_len > 0) {
-            const int h = r.history_len;
-            tree_history.resize((size_t) T * h);
-            std::copy_n(r.history, h, tree_history.data());
-            for (int t = 1; t < T; ++t) {
-                const int32_t* parent = tree_history.data() + (size_t) h_dtree_.parent[t] * h;
-                int32_t* row = tree_history.data() + (size_t) t * h;
-                std::copy_n(parent + 1, h - 1, row);
-                row[h - 1] = h_dtree_.tokens[t];
-            }
+            tree_history = tree_histories(h_dtree_, T, r.history, r.history_len);
             r_draw.history = tree_history.data();
         }
     }
@@ -200,7 +190,14 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
                       r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     has_tree_ = false;
     model::DecodeRequest r_draw = r;
-    if (batch_use_tree_) r_draw.drawn_drafts = false;
+    std::vector<int32_t> tree_history;
+    if (batch_use_tree_) {
+        r_draw.drawn_drafts = false;
+        if (r.history && r.history_len > 0) {
+            tree_history = tree_histories(h_dtree_, r.n_tokens, r.history, r.history_len);
+            r_draw.history = tree_history.data();
+        }
+    }
     if (!prepare_draw(r_draw, err)) return false;
     if (batch_use_tree_) sampling_.row_offsets = st_.dtree->depth;
     return true;
@@ -208,8 +205,8 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 BatchSeg Session::seg_of(const model::BatchView& v, int i) {
     Session& se = *static_cast<Session*>(v.ss[i]);
-    return {&se.st_, v.w.segs[(size_t) i].rows, v.w.segs[(size_t) i].pos0,
-            se.batch_use_tree_ ? se.st_.dtree : nullptr};
+    const int T = v.w.segs[(size_t) i].rows;
+    return {&se.st_, T, v.w.segs[(size_t) i].pos0, se.batch_use_tree_ && tree_branches(se.h_dtree_, T) ? se.st_.dtree : nullptr};
 }
 
 // every row's token and rope position (its session's offset), the drafter's window tokens

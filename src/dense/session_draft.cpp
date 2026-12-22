@@ -239,24 +239,23 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
                 return fail(m_.o.arch + ": invalid UBTree node count");
             if (h_dtree_.parent[0] != -1 || h_dtree_.depth[0] != 0)
                 return fail(m_.o.arch + ": invalid UBTree root");
-            int leaf = 0;
-            for (int t = 0; t < h_dtree_.n_nodes; ++t) {
+            for (int t = 1; t < h_dtree_.n_nodes; ++t) {
                 const int pnode = h_dtree_.parent[t];
-                if (t > 0 && (pnode < 0 || pnode >= t || h_dtree_.depth[t] != h_dtree_.depth[pnode] + 1))
+                if (pnode < 0 || pnode >= t || h_dtree_.depth[t] != h_dtree_.depth[pnode] + 1)
                     return fail(m_.o.arch + ": invalid UBTree ancestry");
-                if (h_dtree_.depth[t] > h_dtree_.depth[leaf]) leaf = t;
             }
-            const int length = std::clamp(h_dtree_.depth[leaf] + 1, 1, kWindow);
-            // Sparse alternatives do not pay for a tree pass when almost the whole proposal is one causal path.
-            if (length < h_dtree_.n_nodes && length * 8 >= h_dtree_.n_nodes * 7) {
-                int32_t path[kWindow];
-                for (int t = length - 1, u = leaf; t >= 0; --t, u = h_dtree_.parent[u]) path[t] = h_dtree_.tokens[u];
-                h_dtree_.n_nodes = length;
-                for (int t = 0; t < length; ++t) {
-                    h_dtree_.tokens[t] = path[t];
-                    h_dtree_.parent[t] = t - 1;
-                    h_dtree_.depth[t] = t;
-                }
+            const int leaf = deepest_node(h_dtree_), length = h_dtree_.depth[leaf] + 1;
+            // A window that branches is compacted on this card and in its K/V planes only, so a layer split and streamed
+            // K/V take one causal path. Sparse alternatives do not pay for a tree pass either when almost the whole
+            // proposal is one path.
+            const bool one_path = m_.split || resident_cells(m_.o.max_context, m_.o.kv_resident) < m_.o.max_context ||
+                                  length * 8 >= h_dtree_.n_nodes * 7;
+            if (length < h_dtree_.n_nodes && one_path) {
+                keep_tree_path(h_dtree_, leaf);
+                // the verify pass reads the device's copy: the sampler its depths, a batch its masks and parents
+                if (cudaMemcpyAsync(st_.dtree, &h_dtree_, sizeof(kernels::DraftTree), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                    return fail(m_.o.arch + ": copying the UBTree path failed");
             }
             n = std::min(h_dtree_.n_nodes - 1, max_n);
             for (int i = 0; i < n; ++i) {
