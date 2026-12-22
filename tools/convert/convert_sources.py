@@ -103,6 +103,10 @@ def from_checkpoint(a) -> None:
         ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
+        for k, ple in enumerate(ples):
+            need = sum(Q4.Spec.from_text_config(ck.text).ple_head_vocab(k)[0])
+            if ple.rows < need:
+                die(f"{a.checkpoint}: n-gram table {k} has {ple.rows} rows, its hash heads address {need}: a shard is missing")
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:

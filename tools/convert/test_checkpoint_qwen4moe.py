@@ -478,6 +478,20 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
+    def test_a_missing_last_table_shard_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            spec = Q.Spec.from_text_config(FIXTURE["base"]["config"])
+            build(d, drop=(PREFIX + f"layers.{spec.ple_layers[0]}.ple.ple_embedding.ngram_embedding."
+                           f"shard_{spec.ple_parts - 1}.weight",))
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "1"], capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("a shard is missing", run.stderr)
+            self.assertFalse(out.exists())
+
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
     """Type-46 rows (per 128 values 4 UE8M0 scales, then 128 E4M3 codes) as float64."""

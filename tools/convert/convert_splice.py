@@ -275,6 +275,8 @@ def splice_ple(a) -> None:
     rec = [c for c in (meta.get("conversions") or {}).get("tensors") or [] if c.get("name") == name]
     if len(rec) != 1:
         die(f"{src}: meta.conversions has {len(rec)} records of {name}")
+    if [ple.dim, ple.rows] != [int(d) for d in t["shape"]]:
+        die(f"{a.checkpoint}: its n-gram table is {ple.rows} rows of {ple.dim}, {src}'s is {t['shape'][1]} of {t['shape'][0]}")
     g_off, g_size = base.section("gguf")
     order = sorted(tens, key=lambda n: tens[n]["offset"])
     partial, w = S.stage_pack(out)
