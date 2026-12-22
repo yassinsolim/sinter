@@ -122,6 +122,7 @@ class VerifyPackTest(unittest.TestCase):
         self.t = Path(self.tmp.name)
         self._orig = (convert.load_vision_helper, convert.export_tokenizer)
         convert.load_vision_helper = lambda: None
+        self.template = True
 
         def tokenizer_files(first, out_dir):
             d = Path(out_dir) / "tokenizer"
@@ -130,7 +131,8 @@ class VerifyPackTest(unittest.TestCase):
             (d / "merges.txt").write_text("a b\n")
             (d / "token_type.json").write_text("[1,1,1,1]")
             (d / "tokenizer.json").write_text("{}")
-            (d / "chat_template.jinja").write_text(CHAT_TEMPLATE)
+            if self.template:
+                (d / "chat_template.jinja").write_text(CHAT_TEMPLATE)
             return sorted(d.iterdir())
 
         convert.export_tokenizer = tokenizer_files
@@ -152,7 +154,8 @@ class VerifyPackTest(unittest.TestCase):
         g.add("general.architecture", "qwen")
         g.add("qwen.block_count", 1, "u32")
         g.add("tokenizer.ggml.tokens", TOKENS)
-        g.add("tokenizer.chat_template", CHAT_TEMPLATE)
+        if self.template:
+            g.add("tokenizer.chat_template", CHAT_TEMPLATE)
         g.add_f32("token_embd.weight", rng.standard_normal((8, 4)).astype(np.float32))
         if big_ple:
             # > CMP_CHUNK contiguous tensor served directly from `gguf` (not in `dense`)
@@ -174,6 +177,12 @@ class VerifyPackTest(unittest.TestCase):
         pack = self.t / f"{stem}.basalt"
         convert.convert(self._args([str(gguf)], pack))
         return gguf, pack
+
+    def test_a_model_without_a_chat_template_passes(self):
+        self.template = False
+        gguf, pack = self._build_pack("bare")
+        ok, out = run_verify(pack, str(gguf), workers=2)
+        self.assertTrue(ok, out)
 
     def test_contiguous_pass_and_multi_chunk_single_byte_mismatches(self):
         gguf, pack = self._build_pack("big", big_ple=True)
