@@ -168,6 +168,13 @@ def _url_host(source: str) -> str:
         return "''"
 
 
+def to_rgb(im):
+    """A Pillow image as RGB. 16-bit gray is scaled first: Pillow's own conversion clips it, and most of it to white."""
+    if im.mode == "I" or im.mode.startswith("I;16"):
+        im = im.convert("I").point(lambda v: v * (1 / 256))
+    return im.convert("RGB")
+
+
 # ------------------------------------------------------------------------------------------------ data: URLs
 def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
     head, comma, payload = source.partition(",")
