@@ -859,5 +859,62 @@ class SessionAffinity(PickSlot):
         self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
 
 
+class Waiting(ParallelCase):
+    """Requests that wait: for the control lines, and for a slot."""
+
+    def test_a_read_that_gave_way_does_not_hold_back_a_longer_one(self):
+        self.start(3)
+        e, done = self.engine, []
+
+        def take(name, n, after=None):
+            turn = e._take_control(threading.Event(), n, after)
+            try:
+                while True:
+                    next(turn)
+            except StopIteration as got:
+                if got.value:
+                    done.append(name)
+                    e._release_control()
+
+        threads = [threading.Thread(target=take, args=("long", 3000), daemon=True),
+                   threading.Thread(target=take, args=("held", 1000, e.ctl_epoch), daemon=True)]
+        with e.ctl:                                   # both wait before either can have the lines
+            for n, th in enumerate(threads, 1):
+                th.start()
+                while e.waiting < n:
+                    time.sleep(0.01)
+        for th in threads:
+            th.join(10)
+        self.assertEqual(done, ["long", "held"])
+
+    def test_a_request_waiting_for_a_slot_sends_heartbeats(self):
+        self.start(2)
+        e, cancel, beat, later = self.engine, threading.Event(), threading.Event(), [0.0]
+        with e.slot_cv:
+            e.slot_busy[:] = [True, True]
+
+        def ask():
+            for item in e.generate([65] * 40, 8, {}, cancel):
+                if item is None and later[0]:
+                    beat.set()
+
+        clock = mock.Mock(wraps=time, monotonic=lambda: time.monotonic() + later[0])
+        with mock.patch("serve.engine.process_batch.time", clock):
+            th = threading.Thread(target=ask, daemon=True)
+            th.start()
+            deadline = time.monotonic() + 8
+            while not beat.is_set() and time.monotonic() < deadline:
+                later[0] += 10.0
+                with e.slot_cv:
+                    e.slot_cv.notify_all()
+                time.sleep(0.05)
+            cancel.set()
+            with e.slot_cv:
+                e.slot_cv.notify_all()
+            th.join(15)
+        self.assertTrue(beat.is_set())
+        self.assertFalse(th.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()
