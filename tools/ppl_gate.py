@@ -169,15 +169,13 @@ def carryover(rows_path: str, repeat: int) -> str:
         if len(f) < 10:
             continue
         seen.setdefault((int(f[0]), int(f[1])), []).append(float(f[3]))
-    worst, pair, n = 0.0, None, 0
-    for key, v in seen.items():
-        if len(v) < repeat:
-            continue
-        n += 1
-        if max(v) - min(v) > worst:
-            worst, pair = max(v) - min(v), key
+    spread = {key: max(v) - min(v) if all(map(math.isfinite, v)) else math.nan
+              for key, v in seen.items() if len(v) >= repeat}
+    n = len(spread)
     if n == 0:
         return f"carryover: nothing repeated {repeat} times - the engine wrote fewer rows than the passes asked for"
+    worst = _max_or_nan(spread.values())
+    pair = next((key for key, d in spread.items() if math.isnan(d) or 0 < d == worst), None)
     where = f" (chunk {pair[0]} pos {pair[1]})" if pair else ""
     return (f"state carryover across {repeat} passes: max |d nll| {worst:.5f} nats over {n} positions{where} - "
             f"a few thousandths is the tier's card/CPU rounding, about a nat is a request inheriting the "

@@ -23,6 +23,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ppl_gate import _max_or_nan  # noqa: E402
+
 
 def read_ids(path: Path) -> list[int]:
     text = path.read_text().strip()
@@ -112,7 +115,7 @@ def main() -> int:
         print(f"the two runs gave different lengths: {len(ref)} and {len(new)}")
         return 2
 
-    kl, same_tok, gaps, max_dp = [], 0, [], 0.0
+    kl, same_tok, gaps, diffs = [], 0, [], []
     shared_counts = []
     first_diff = None   # the first step whose argmax differs, and how close the tie was there
     for r, n in zip(ref, new):
@@ -129,20 +132,18 @@ def main() -> int:
             rgap = rs[0][1] - rs[1][1] if len(rs) > 1 else float("nan")
             ngap = ns[0][1] - ns[1][1] if len(ns) > 1 else float("nan")
             first_diff = (len(kl), r["token"], n["token"], rgap, ngap,
-                          abs(pd.get(r["token"], 0.0) - pd.get(n["token"], 0.0)))
+                          abs(pd[r["token"]] - qd.get(r["token"], math.nan)))
         rp = sorted(pd.values(), reverse=True)
         if len(rp) > 1:
             gaps.append(rp[0] - rp[1])
         shared = set(pd) & set(qd)
         shared_counts.append(len(shared))
         k = 0.0
-        mx = 0.0
         for tok in shared:
             lp, lq = pd[tok], qd[tok]   # natural-log probabilities, as the engine's P lines give them
             k += math.exp(lp) * (lp - lq)
-            mx = max(mx, abs(lp - lq))
+            diffs.append(abs(lp - lq))
         kl.append(k)
-        max_dp = max(max_dp, mx)
 
     n = len(kl)
     print(f"the steps compared: {n}")
@@ -152,10 +153,11 @@ def main() -> int:
         print(f"the first step whose argmax differs: step {step} (ref token {rt}, new token {nt})")
         print(f"  the tie's margin there: ref {rgap:.4g}, new {ngap:.4g}")
         print(f"  the winner's logprob in the two builds: {dlp:.4g} apart")
-    print(f"  the KLD: mean {sum(kl)/n:.4g}, max {max(kl):.4g}")
-    print(f"  the largest |dlogprob| over a shared token: {max_dp:.4g}")
+    print(f"  the KLD: mean {sum(kl)/n:.4g}, max {_max_or_nan(kl):.4g}")
+    print(f"  the largest |dlogprob| over a shared token: {_max_or_nan(diffs) if diffs else math.nan:.4g}")
     print(f"  the same argmax: {same_tok}/{n} ({100.0*same_tok/n:.1f}%)")
-    print(f"  the top-2 gap (how close the tie was): mean {sum(gaps)/len(gaps):.4g}, max {max(gaps):.4g}")
+    top2 = f"mean {sum(gaps)/len(gaps):.4g}, max {_max_or_nan(gaps):.4g}" if gaps else "n/a (one token a step)"
+    print(f"  the top-2 gap (how close the tie was): {top2}")
     return 0
 
 
