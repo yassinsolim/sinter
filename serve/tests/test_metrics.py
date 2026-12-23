@@ -660,6 +660,16 @@ class PerGpu(unittest.TestCase):
         self.assertEqual([p for p, _ in opened], ["/proc/cpuinfo", "/proc/stat", "/proc/meminfo"])
         self.assertTrue(all(fp.closed for _, fp in opened))
 
+    def test_proc_cpu_load_counts_guest_time_once(self):
+        import builtins
+        import io
+        from unittest import mock
+
+        # user and nice hold the guest time already: 60 busy and 40 idle ticks between the two reads
+        lines = iter(("cpu  100 10 0 200 0 0 0 0 90 10\n", "cpu  150 20 0 240 0 0 0 0 140 20\n"))
+        with mock.patch.object(builtins, "open", lambda *a, **kw: io.StringIO(next(lines))):
+            self.assertAlmostEqual(telemetry._CpuRamFallback().cpu(), 60.0)
+
 
 class EngineStderr(unittest.TestCase):
     def test_without_a_log_file_the_engine_stderr_reaches_the_sink(self):

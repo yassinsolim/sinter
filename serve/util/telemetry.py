@@ -230,7 +230,7 @@ class _CpuRamFallback:
     def _times(self):
         try:
             with open("/proc/stat", encoding="ascii", errors="replace") as fp:
-                f = [int(x) for x in fp.readline().split()[1:]]
+                f = [int(x) for x in fp.readline().split()[1:9]]   # the later fields, guest time, are part of user and nice
             return f[3] + f[4], sum(f)
         except (OSError, ValueError, IndexError):
             return None
