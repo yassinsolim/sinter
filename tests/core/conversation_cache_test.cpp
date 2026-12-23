@@ -235,6 +235,23 @@ int run_conversation_cache_test() {
         check(pool.bytes() == 0, "shedding empties the pool");
     }
     {
+        // a park the prefault reservation leaves no room for is refused before it drops the copy it would supersede
+        const auto turn = [](std::initializer_list<int32_t> live, std::initializer_list<int32_t> deepest) {
+            auto parked = image(live);
+            parked.checkpoints.emplace_back().ids = deepest;
+            return parked;
+        };
+        auto next = turn({1, 2, 4, 5}, {1, 2});
+        ConversationCache cache(next.bytes(), 4);
+        check(cache.put(turn({1, 2, 3}, {1, 2})), "park the earlier turn");
+        cache.prefault_counter()->fetch_add(1);
+        check(!cache.put(std::move(next)), "a park over the budget with the prefault reservation is refused");
+        check(cache.size() == 1 && cache.superseded() == 0, "the refused park leaves the earlier turn parked");
+        cache.prefault_counter()->fetch_sub(1);
+        check(cache.put(turn({1, 2, 4, 5}, {1, 2})) && cache.size() == 1 && cache.superseded() == 1,
+              "with the reservation gone the same park replaces the earlier turn");
+    }
+    {
         constexpr size_t segment = ConversationBuffer::segment_bytes;
         auto recyclable = [&](int32_t id) {
             auto parked = image({id});
