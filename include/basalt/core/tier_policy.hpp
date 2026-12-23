@@ -439,6 +439,33 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 
+/// Which of a wide window's missed experts go over the bus (a row-aware split, model-independent). Missed expert i has
+/// `rows[i]` window rows; `copyable[i]` says its blob can be copied (pinned). The pool takes about as long for a missed
+/// expert whatever its rows (it streams the weights: `cpu_us`), the bus takes the blob's bytes over the link (`bus_us`),
+/// so both finish together when the bus has the share cpu_us / (cpu_us + bus_us) of the misses, counted in groups. The
+/// experts with the MOST rows go first: their weights cross once and the card computes all their rows. With `all_bus`
+/// every copyable expert goes, whatever its rows. An expert of more rows than `group_rows` is several groups of one blob;
+/// `groups_cap` bounds the groups the bus takes (the staging blobs). Sets `to_bus[i]`; returns the groups used.
+inline int bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,
+                       int group_rows, int groups_cap, uint8_t* to_bus) {
+    std::vector<int> cand;
+    for (int i = 0; i < n; ++i) {
+        to_bus[i] = 0;
+        if (copyable[i]) cand.push_back(i);
+    }
+    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return rows[a] > rows[b]; });
+    const int want = all_bus ? groups_cap : (int) ((double) n * (cpu_us / (cpu_us + bus_us)) + 0.5);
+    int used = 0;
+    for (const int i : cand) {
+        if (used >= want) break;
+        const int parts = (rows[i] + group_rows - 1) / group_rows;
+        if (used + parts > groups_cap) continue;
+        to_bus[i] = 1;
+        used += parts;
+    }
+    return used;
+}
+
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
 /// over the rest: about the experts a window of `n_tok` rows sends it.
 inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }
