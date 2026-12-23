@@ -232,7 +232,8 @@ def main():
     funcs = {}
     for res in per_file:
         for name, loads in res:
-            funcs[name] = loads
+            seen = funcs.setdefault(name, [])   # a kernel can be in several objects, each with its own code
+            seen.extend(load for load in loads if load not in seen)
     names = sorted(funcs)
     if not names:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
         print('check_pdl_order: no function with a load before ACQBULK in %d file(s): is %s working?' %
