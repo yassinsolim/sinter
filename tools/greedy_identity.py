@@ -16,7 +16,8 @@ the solo one. A slot reads its prompt through the batched prompt path, so BASE_S
 request reads it that way too (a short read through the decode windows is a different computation, see
 docs/precision/qwen38-flash-next.md#prefill).
 
-Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails.
+Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails
+or a prompt gets no tokens at all.
 """
 from __future__ import annotations
 
@@ -270,6 +271,10 @@ def main(argv: list[str] | None = None) -> int:
             i = next((k for k, (x, y) in enumerate(zip(ref, new)) if x != y), min(len(ref), len(new)))
             print(f"GREEDY DIFFERS: {name}, token {i}: ref {ref[i:i + 5]} new {new[i:i + 5]} (logs: {logs})")
             return 1
+    empty = [name for name, tokens in zip(PROMPTS, results["ref"]) if not tokens]
+    if empty:
+        print(f"greedy_identity: no tokens to compare for {', '.join(empty)} (logs: {logs})", file=sys.stderr)
+        return 2
     print("GREEDY IDENTICAL")
     return 0
 

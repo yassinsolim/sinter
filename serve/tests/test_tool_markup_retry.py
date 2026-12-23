@@ -58,6 +58,15 @@ class Hold(unittest.TestCase):
         self.assertEqual(hold.held, [])
         self.assertIn(CALL, "".join(e.text or "" for e in out))
 
+    def test_a_fence_in_pieces_counts_as_one(self):
+        # the example's fence opens or closes over two events: the call after it is held, the one inside it is not
+        for pieces, held in ((["```\ncode\n``", "`\n", CALL], True), (["``", "`\ncode\n```\n", CALL], True),
+                             (["`", "``\n", CALL], False), (["``", "`\n" + CALL], False)):
+            with self.subTest(pieces=pieces[:2]):
+                hold = ToolMarkupHold(armed=True)
+                hold.push([Event("content", p) for p in pieces])
+                self.assertEqual(hold.text, CALL if held else "")
+
     def test_an_unarmed_hold_sends_everything(self):
         hold = ToolMarkupHold(armed=False)
         self.assertEqual(len(hold.push([Event("content", CALL)])), 1)
