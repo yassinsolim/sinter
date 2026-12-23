@@ -4,7 +4,7 @@ Starts `basalt --serve --ppl-out DIR/rows.txt`, sends one `GEN 1 score=0 score_t
 whole stream is teacher-forced, so every reference row exists), splits the rows file per conversation by byte offset
 and writes DIR/conv_NNNN.txt. Conversations longer than --max-context are skipped. Then: score.py REF --basalt
 DIR/conv_*.txt [--smoke], which scores the conversations the file names give."""
-import argparse, os, subprocess, sys, time
+import argparse, glob, os, subprocess, sys, time
 from pathlib import Path
 from safetensors.numpy import load_file
 from common import smoke_convs
@@ -21,7 +21,8 @@ convs = smoke_convs(off) if a.smoke else [c for c in range(len(off) - 1) if off[
 if a.limit: convs = convs[:a.limit]
 os.makedirs(a.out, exist_ok=True)
 rows = os.path.join(a.out, "rows.txt")
-if os.path.exists(rows): os.remove(rows)
+for old in [rows, *glob.glob(os.path.join(glob.escape(a.out), "conv_*.txt"))]:   # score.py reads every conv_*.txt here
+    if os.path.exists(old): os.remove(old)
 log = open(os.path.join(a.out, "engine.log"), "w")
 eng = subprocess.Popen([a.engine, "--serve", "--model", a.pack, "--gpu", a.gpu, "--max-context", str(a.max_context),
                         "--prompt-cache", "0", "--ppl-out", rows], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
