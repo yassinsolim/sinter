@@ -789,8 +789,9 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
-        const size_t n = image.bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        const size_t n = image.bytes(), warm = prefault_bytes();
+        if (!enabled() || held > budget_ || warm > budget_ - held || n > budget_ - held - warm)
+            return false;   // make_room's refusal, before drop_superseded frees anything
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
