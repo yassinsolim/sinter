@@ -1,4 +1,5 @@
-// tests/model/batch_check_test.cpp - the batch check (model/batch_check.hpp) on a fake session, three modes, CPU only.
+// tests/model/batch_check_test.cpp - the batch check (model/batch_check.hpp) on a fake session, three modes, and its
+// mixed-step check with more sessions than a batch has rows. CPU only.
 // sound: a window's state moves at once. late commit: a window's commit is applied only by the next window or batch, and a
 // prompt read from position 0 does not apply it, so a commit left open lands in the next prompt's state (the fault of the
 // settle fix). late commit after batch calls only: alone windows are sound, so the alone passes repeat; the commit of a batch
@@ -7,9 +8,11 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_check.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -28,6 +31,7 @@ enum class Mode { Sound, LateCommit, LateAfterBatch, Overwrite };
 
 constexpr int kVocab = 32;
 constexpr int kCap = 4;
+constexpr int kChunk = 16;   // the prompt chunk of the mixed-step check
 constexpr uint64_t kSeed = 1469598103934665603ull;
 
 uint64_t mix(uint64_t h, uint64_t v) {
@@ -49,6 +53,7 @@ public:
     Fake(Engine& e, int id) : e_(e), id_(id) {}
 
     int batch_rows() const override { return kCap; }
+    int prefill_window_rows() const override { return kChunk; }
     bool split_pipeline_capable() const override { return true; }
     bool split_pipeline_overlap_check() const override { return true; }
 
@@ -81,6 +86,7 @@ public:
     Result prefill_chunk(const PrefillRequest& r) override {
         if (r.pos == 0) h_ = kSeed;   // a read from position 0 zeroes the state; it does not apply pending commits
         for (int i = 0; i < r.n_tokens; ++i) h_ = mix(h_, (uint64_t) r.tokens[i]);
+        if (r.beside) std::this_thread::sleep_for(std::chrono::milliseconds(20));   // a chunk in flight long enough for a round
         return {};
     }
 
@@ -94,6 +100,9 @@ public:
     Result decode_batch(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
         apply_pending();
         e_.last_batch = true;
+        int rows = 0;
+        for (int i = 0; i < n; ++i) rows += reqs[i].n_tokens;
+        if (n < 1 || rows > kCap) return {Status::Error, "a batch of no session or of more rows than it holds"};
         for (int i = 0; i < n; ++i) static_cast<Fake*>(sessions[i])->compute(reqs[i]);
         return {};
     }
@@ -171,6 +180,16 @@ Result run(Mode mode, BatchCheck& out) {
     return check_batch(ss, 4, prompt, 3, kVocab, out);
 }
 
+Result run_mixed(int n, BatchCheck& out) {
+    Engine e;
+    std::vector<Fake> sessions;
+    sessions.reserve((size_t) n);
+    for (int i = 0; i < n; ++i) sessions.emplace_back(e, i);
+    std::vector<ModelSession*> ss;
+    for (Fake& s : sessions) ss.push_back(&s);
+    return check_mixed(ss.data(), n, make_prompt(), kVocab, out);
+}
+
 bool contains(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 }  // namespace
 
@@ -223,6 +242,15 @@ int main() {
         check(out.control_differ > 0, "late commit after batch calls: only the control pass shows it");
         check(out.failed(), "late commit after batch calls: the check fails through the control count");
         check(contains(out.summary(), "differ in the control pass: FAILED"), "late commit after batch calls: the summary names the control count");
+    }
+    for (const int n : {3, 5, 6, 7}) {   // 2 to 6 sessions beside the prompt read, a batch of 4 rows
+        BatchCheck out;
+        const Result r = run_mixed(n, out);
+        const std::string at = "mixed, " + std::to_string(n) + " sessions: ";
+        check(r.ok(), (at + "the check runs").c_str());
+        check(out.compared > 1 && !out.failed(), (at + "windows were compared and none differs").c_str());
+        const std::string batched = " rounds of " + std::to_string(n - 1 < kCap ? n - 1 : kCap) + " sessions";
+        check(contains(out.report, batched.c_str()), (at + "the report counts the sessions of a round").c_str());
     }
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
