@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Run a local model on this Mac with settings that fit its memory.
+
+    ./sinter up         pick a model and memory budget for this Mac, and serve it
+    ./sinter doctor     check this Mac and say what would stop it
+
+Python's standard library alone, from the 3.9 that Xcode's tools bring.
+"""
+
+import argparse
+import os
+import platform
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+from collections import namedtuple
+from pathlib import Path
+
+GIB = 1024**3
+REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+DRAFT = "Qwen4-35B-A3B-DFlash2"
+ENGINE_FORMULA = "incoai/tap/splash"
+# What the engine itself asks for.
+MIN_MACOS = (26, 4)
+MIN_CHIP = 3
+# Memory the engine leaves to macOS when it starts.
+HOST_RESERVE_GIB = 2
+
+# budget: the engine's Metal memory in GiB, or None to let it size itself.
+# download_gb: the model's files. basis: where the figures come from.
+Profile = namedtuple("Profile", "variant budget download_gb summary basis")
+Mac = namedtuple("Mac", "chip ram_gib macos available_gib gpu_limit_mb")
+
+PROFILES = {
+    24: {
+        "balanced": Profile(
+            "UD-IQ3_XXS", 14, 28.8, "3-bit, about 9 GB left for other apps", "measured on a 24 GB M5"
+        ),
+        "fast": Profile(
+            "UD-IQ2_XXS", 14, 23.9, "2-bit, quickest, for chat rather than long coding tasks", "measured on a 24 GB M5"
+        ),
+    },
+    16: {
+        "balanced": Profile(
+            "UD-Q2_K_XL", None, 27.7, "2-bit, most experts stay on the SSD", "the engine's own advice, not tested here"
+        ),
+    },
+    32: {
+        "balanced": Profile(
+            "UD-Q4_K_M", None, 35.2, "4-bit", "the engine's own advice, not tested here"
+        ),
+    },
+}
+
+
+class Refusal(Exception):
+    """Something the user has to change first."""
+
+
+def tier(ram_gib):
+    """The profile set for a Mac: the largest one its memory reaches."""
+    fitting = [size for size in PROFILES if size <= ram_gib]
+    if not fitting:
+        raise Refusal(f"this Mac has {ram_gib} GB of memory; the smallest supported size is {min(PROFILES)} GB")
+    return max(fitting)
+
+
+def choose(ram_gib, mode):
+    profiles = PROFILES[tier(ram_gib)]
+    if mode not in profiles:
+        raise Refusal(f"--mode {mode} is only set up for 24 GB Macs; this one has: {', '.join(profiles)}")
+    return profiles[mode]
+
+
+def _run(*command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=False).stdout.strip()
+    except OSError:
+        return ""
+
+
+def _number(text):
+    return int(text) if text.isdigit() else 0
+
+
+def read_mac():
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise Refusal("this command needs a Mac with Apple silicon")
+    ram = _number(_run("sysctl", "-n", "hw.memsize"))
+    free_percent = _number(_run("sysctl", "-n", "kern.memorystatus_level"))
+    version = tuple(int(part) for part in platform.mac_ver()[0].split(".")[:2])
+    return Mac(
+        chip=_run("sysctl", "-n", "machdep.cpu.brand_string"),
+        ram_gib=round(ram / GIB),
+        macos=version,
+        available_gib=ram * free_percent / 100 / GIB,
+        gpu_limit_mb=_number(_run("sysctl", "-n", "iogpu.wired_limit_mb")),
+    )
+
+
+def chip_generation(chip):
+    found = re.search(r"\bM(\d+)\b", chip)
+    return int(found.group(1)) if found else 0
+
+
+def hub_cache():
+    """Where Hugging Face programs, the engine among them, keep what they download."""
+    home = os.environ.get("HF_HOME", "~/.cache/huggingface")
+    return Path(os.environ.get("HF_HUB_CACHE", f"{home}/hub")).expanduser()
+
+
+def find_model(variant, folder):
+    """The first part of the newest complete copy, in the folder or among earlier downloads, or None."""
+    complete = []
+    for place in (folder.expanduser(), hub_cache() / f"models--{REPO.replace('/', '--')}"):
+        for first in place.rglob(f"*-{variant}-00001-of-*.gguf"):
+            total = int(first.stem.rsplit("-of-", 1)[1])
+            stem = first.name.split("-00001-of-")[0]
+            parts = [first.with_name(f"{stem}-{n:05d}-of-{total:05d}.gguf") for n in range(1, total + 1)]
+            if all(part.is_file() for part in parts):
+                complete.append(first)
+        if complete:
+            return max(complete, key=lambda path: path.stat().st_mtime)
+    return None
+
+
+def find_draft(folder):
+    draft = folder.expanduser() / DRAFT
+    return draft if (draft / "model.safetensors").is_file() and (draft / "config.json").is_file() else None
+
+
+def engine_command(engine, profile, model, draft, port, extra=()):
+    command = [str(engine), "serve", "--model", f"{REPO}:{profile.variant}", "--port", str(port)]
+    if model:
+        command += ["--model-dir", str(model)]
+        if draft:
+            command += ["--draft-model", str(draft)]
+    command += ["--language-only", "--max-concurrent-requests", "1"]
+    if profile.budget:
+        command += ["--max-memory", f"{profile.budget}G"]
+    return command + list(extra)
+
+
+def port_in_use(port):
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def largest_apps(count=4):
+    """Memory by app, helpers counted with the app they belong to."""
+    totals = {}
+    for line in _run("ps", "-axo", "rss=,comm=").splitlines():
+        size, _, path = line.strip().partition(" ")
+        found = re.search(r"/([^/]+)\.app/", path)
+        if found and size.isdigit():
+            totals[found.group(1)] = totals.get(found.group(1), 0) + int(size) * 1024
+    ranked = sorted(totals.items(), key=lambda item: -item[1])[:count]
+    return [f"{name} {size / GIB:.1f} GB" for name, size in ranked if size > GIB / 4]
+
+
+def problems(mac):
+    """What stops the engine on this Mac."""
+    found = []
+    if chip_generation(mac.chip) < MIN_CHIP:
+        found.append(f"{mac.chip or 'this chip'} is too old: the engine needs an M{MIN_CHIP} or newer")
+    if mac.macos < MIN_MACOS:
+        found.append("macOS {}.{} is too old: the engine needs {}.{} or later".format(*mac.macos, *MIN_MACOS))
+    return found
+
+
+def memory_warning(mac, profile):
+    if not profile.budget:
+        return None
+    needed = profile.budget + HOST_RESERVE_GIB
+    if mac.available_gib >= needed:
+        return None
+    apps = largest_apps()
+    advice = f" Largest apps open: {', '.join(apps)}." if apps else ""
+    return f"about {mac.available_gib:.0f} GB is free and this needs {needed} GB, so it may be slow or wait.{advice}"
+
+
+def confirm(question, assume_yes):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def find_engine(choice, assume_yes):
+    engine = shutil.which(os.path.expanduser(choice))
+    if engine:
+        return engine
+    if choice != "splash":
+        raise Refusal(f"no program at {choice}")
+    install = f"brew install {ENGINE_FORMULA}"
+    if not shutil.which("brew"):
+        raise Refusal(f"the Splash engine is not installed. Get Homebrew from https://brew.sh, then run: {install}")
+    if not confirm("The Splash engine is not installed. Install it with Homebrew?", assume_yes):
+        raise Refusal(f"the Splash engine is not installed. Run: {install}")
+    subprocess.run(["brew", "install", ENGINE_FORMULA], check=True)
+    engine = shutil.which(choice)
+    if not engine:
+        raise Refusal("Homebrew finished, but `splash` is not on the PATH")
+    return engine
+
+
+def up(args):
+    mac = read_mac()
+    blocked = problems(mac)
+    if blocked:
+        raise Refusal("; ".join(blocked))
+    profile = choose(mac.ram_gib, args.mode)
+    if not args.dry_run and port_in_use(args.port):
+        raise Refusal(f"port {args.port} is in use, perhaps by a server already running; pass another --port")
+    model = find_model(profile.variant, args.models_dir)
+    draft = find_draft(args.models_dir)
+
+    print(f"{mac.chip}, {mac.ram_gib} GB: Qwen4 35B {profile.variant} ({profile.summary}; {profile.basis})")
+    print(f"Model: {model or f'not on this Mac yet, downloads {profile.download_gb:.0f} GB'}")
+    warning = memory_warning(mac, profile)
+    if warning:
+        print(f"Memory: {warning}")
+
+    if args.dry_run:
+        print(shlex.join(engine_command(args.engine, profile, model, draft, args.port, args.engine_options)))
+        return
+    engine = find_engine(args.engine, args.yes)
+    if not model:
+        free_gb = shutil.disk_usage(Path.home()).free / 1e9
+        if free_gb < profile.download_gb + 15:
+            raise Refusal(f"the download is {profile.download_gb:.0f} GB and only {free_gb:.0f} GB of disk is free")
+        if not confirm(f"Download {profile.download_gb:.0f} GB from huggingface.co/{REPO}?", args.yes):
+            raise Refusal("nothing downloaded; pass --yes to download without the question")
+    print(f"Chat at http://127.0.0.1:{args.port} once it says Ready. Ctrl+C stops it.", flush=True)
+    command = engine_command(engine, profile, model, draft, args.port, args.engine_options)
+    os.execv(engine, command)
+
+
+def doctor(args):
+    mac = read_mac()
+    profile = choose(mac.ram_gib, "balanced")
+    blocked = problems(mac)
+    print("Mac      {}, {} GB, macOS {}.{}".format(mac.chip, mac.ram_gib, *mac.macos))
+    for problem in blocked:
+        print(f"         PROBLEM: {problem}")
+    print(f"Memory   {memory_warning(mac, profile) or f'about {mac.available_gib:.0f} GB free, enough'}")
+    if mac.gpu_limit_mb:
+        print(f"GPU      limit raised to {mac.gpu_limit_mb} MB; the profiles here do not need that")
+    else:
+        print("GPU      macOS's default limit, which is enough: experts that do not fit stream from the SSD")
+    engine = shutil.which(os.path.expanduser(args.engine))
+    print(f"Engine   {_run(engine, '--version') if engine else f'not installed; run: brew install {ENGINE_FORMULA}'}")
+    for mode, each in PROFILES[tier(mac.ram_gib)].items():
+        found = find_model(each.variant, args.models_dir)
+        print(f"Model    {mode}: {each.variant}, {found or f'not here yet, {each.download_gb:.0f} GB to download'}")
+    print(f"Disk     {shutil.disk_usage(Path.home()).free / 1e9:.0f} GB free")
+    return 1 if blocked else 0
+
+
+def parse(argv):
+    engine_options = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, engine_options = argv[:split], argv[split + 1 :]
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--models-dir", type=Path, default=Path("~/Models"), help="where local models are (default: ~/Models)")
+    shared.add_argument("--engine", default="splash", metavar="PATH", help="the Splash program to run (default: the installed one)")
+    parser = argparse.ArgumentParser(prog="sinter", description="Run a local model with settings that fit this Mac's memory.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    serve = commands.add_parser("up", parents=[shared], help="pick a model for this Mac and serve it",
+                                epilog="Options after -- go to the engine unchanged.")
+    serve.add_argument("--mode", choices=("balanced", "fast"), default="balanced",
+                       help="balanced (default), or fast: quicker, but weaker at long coding tasks")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--yes", action="store_true", help="install and download without asking")
+    serve.add_argument("--dry-run", action="store_true", help="show what would run, and stop")
+    serve.set_defaults(run=up)
+    check = commands.add_parser("doctor", parents=[shared], help="check this Mac")
+    check.set_defaults(run=doctor)
+    args = parser.parse_args(argv)
+    args.engine_options = engine_options
+    return args
+
+
+def main(argv=None):
+    args = parse(sys.argv[1:] if argv is None else argv)
+    try:
+        return args.run(args) or 0
+    except Refusal as refusal:
+        print(f"sinter: {refusal}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

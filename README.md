@@ -6,6 +6,54 @@
 
 ---
 
+## Quick start for a 24 GB Mac
+
+```sh
+git clone https://github.com/yassinsolim/sinter
+cd sinter
+./sinter up
+```
+
+`sinter up` checks the Mac, picks a version of Qwen4-35B-A3B and a memory budget that fit it, and serves a chat page and an OpenAI-compatible API at <http://127.0.0.1:8000>. It asks before it installs or downloads anything. `./sinter doctor` checks the Mac without starting anything, and `./sinter up --dry-run` shows the command it would run.
+
+It needs an M3 or newer and macOS 26.4 or later. No build is needed: it runs the [Splash](https://github.com/incoai/splash) engine (Apache-2.0) from Homebrew, which is faster than Sinter's own Metal engine.
+
+| Mode | Model | Download | Use it for |
+|---|---|---|---|
+| `balanced` (default) | `UD-IQ3_XXS`, 3-bit | 28.8 GB | Chat and coding agents |
+| `--mode fast` | `UD-IQ2_XXS`, 2-bit | 23.9 GB | Chat |
+
+Use `balanced` for long coding tasks. In [one tester's 40-minute coding task](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/discussions/65), a larger 2-bit version than this one scored 6.6 where the original model scored 43.1, over six runs each with a wide spread.
+
+### Why it fits
+
+- **Experts stream from the SSD.** The model uses 8 of 256 experts per layer for each token. The engine keeps the busiest ones in memory (41% of them in `balanced`) and reads the rest when needed. 93% of lookups while writing were found in memory.
+- **The 11.5 GB n-gram table stays on the SSD.**
+- **A small draft model** (DFlash2) guesses several tokens ahead, which makes up for the SSD reads.
+- **A 14 GiB budget** leaves about 9 GB for macOS and other apps. Raising the GPU limit (`iogpu.wired_limit_mb`) is not needed.
+
+### Measured on a 24 GB M5
+
+MacBook Pro with a 10-core GPU, macOS 26.6.2, on battery, the same prompts for each engine, one run each:
+
+| Engine and model | Writing, tok/s | Reading a 6K prompt, tok/s | Memory free while loaded |
+|---|---|---|---|
+| **`sinter up`, 3-bit** | **49–61** | **1,213** | **37–38%** |
+| `sinter up --mode fast`, 2-bit | 57–79 | 1,194 | 37–38% |
+| llama.cpp 1.1.1, the same 3-bit file | 32–34 | 502 | 8–10% |
+| llama.cpp 1.1.1, the same 2-bit file | 37–39 | 542 | 31–32% |
+| Sinter's own engine, STQ 2.75 bpw | 18–24 | 86 | 26–28% |
+
+With a 25K prompt, `sinter up` read at about 1,150 tok/s and wrote at 52 tok/s in 3-bit and 68 in 2-bit. Splash was version 1.8.2.
+
+16 GB and 32 GB or larger Macs get the file Splash's documentation recommends and its automatic memory sizing. Those are not tested here.
+
+---
+
+# Sinter's own Metal engine
+
+The rest of this page covers the native engine in this repository, which runs `.basalt` packs.
+
 ## Highlights (Apple Silicon Metal 4)
 
 - **Native Metal 4 + M5 Neural Accelerator (NAX) kernels**:
@@ -41,12 +89,7 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (`12.88 GiB` default, PLE stream
 | **DFlash2 Speculative Decode** | **15.3 tok/s** (short) / up to **5.50 avg accept** (long ctx) | Opt-in (`SINTER_SPECULATIVE=1`), greedy token match (`worst_abs_logit_diff <= 1e-5` vs `step()`) |
 | **Direct-SSD PLE Latency** | **~0.25 ms / token** | Overlapped with embedding + Layer 0 on NVMe |
 
-### Comparison vs `llama.cpp` on the same 24 GB M5 Mac (1,953-token prompt)
-
-| Engine | Model Quant | Active Memory | Cold Prefill | Warm Turn (RAM Prefix Cache) | Decode Speed |
-|---|---|---|---|---|---|
-| **Sinter (Metal 4)** | `STQ-2.750bpw-12GB.basalt` | **12.88 GiB** | **100.0 tok/s** (19.5 s) | **0.57 – 1.17 s prefill** (`1.92 s` full turn at 1.8K) | **17.3 – 25.3 tok/s** |
-| `llama.cpp` (`UD-IQ3_XXS`) | `IQ3_XXS` GGUF (~26.7 GB) | ~16.0 GiB + swap | 46.8 tok/s (45.3 s) | 2.50 s (16 tok reply, RAM only) | 4.9 – 7.4 tok/s |
+For this engine beside Splash and `llama.cpp`, see [Measured on a 24 GB M5](#measured-on-a-24-gb-m5).
 
 > **Why DFlash2 is opt-in (`SINTER_SPECULATIVE=1`):** DFlash2 verification uses the FP32-activation INT8 batch GEMM (`gemm_i8_batch_f32`) and batched sparse QSA selection beyond 2,051 tokens so speculative greedy output matches standard `step()` token-for-token (`worst_abs_logit_diff = 0.000007` short, `0.000010` >2,051, verified by `qwen4_parity` CTest). On Apple M5's 10-core GPU, block-8 MoE verification + partial-accept prefix replay is slower than fused 1-token decode (`15.3` vs `25.3 tok/s`) on short prompts, so DFlash2 is disabled by default and opt-in via `SINTER_SPECULATIVE=1`.
 ## Requirements (macOS / Apple Silicon)
@@ -57,7 +100,7 @@ Model: `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` (`12.88 GiB` default, PLE stream
 
 ---
 
-## Quick Start (macOS)
+## Build and run the native engine
 
 ### 1. Build Sinter
 
