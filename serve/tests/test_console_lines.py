@@ -68,6 +68,17 @@ class Lines(unittest.TestCase):
         self.assertEqual(v["accept_pos"], [1.0])
         self.assertIsNone(v["hit"])                                           # no lookups: a dense model
 
+    def test_a_run_after_one_without_windows_is_a_new_run(self):
+        clk = Clock()
+        c = ConsoleLines(clock=clk)
+        c.feed("XSLOT 0 0 0 0 0 0 0 -")                                       # a request that ended while reading
+        clk.t += 5
+        started = clk.t
+        c.feed("XSLOT 0 0 0 0 0 0 0 -")
+        clk.t += 1
+        c.feed("XSLOT 0 10 30 90 100 0 0 8/10")
+        self.assertEqual(c.slot(0, since=started)["accept_pos"], [0.8])
+
     def test_a_request_in_several_engine_runs_adds_them_up(self):
         clk = Clock()
         c = ConsoleLines(clock=clk)

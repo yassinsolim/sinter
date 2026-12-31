@@ -3,9 +3,11 @@
 #include "basalt/model/gpu_check.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace basalt::model;
@@ -55,6 +57,13 @@ int main() {
     CHECK(write_gpu_trace(path, a, err));
     GpuTrace r;
     CHECK(read_gpu_trace(path, r, err) && r.tokens == a.tokens && r.logits == a.logits && r.n_vocab == 64);
+    // a header that names more than the file holds is refused before anything is sized from it
+    for (const int64_t n_vocab : {int64_t(1) << 40, int64_t(1) << 60, INT64_MAX}) {
+        CHECK(write_gpu_trace(path, a, err));
+        std::fstream(path, std::ios::binary | std::ios::in | std::ios::out).seekp(8).write((const char*) &n_vocab, sizeof n_vocab);
+        err.clear();
+        CHECK(!read_gpu_trace(path, r, err) && !err.empty());
+    }
     std::remove(path.c_str());
     CHECK(!read_gpu_trace(path, r, err));
     CHECK(gpu_compare_line(compare_gpu_traces(a, a)).find("BITWISE") != std::string::npos);

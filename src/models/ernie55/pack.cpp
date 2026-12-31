@@ -196,7 +196,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     // Validate general bounds and every dimension hard-coded in the CUDA kernels and KV cache layouts.
     if (g.n_layers <= 0 || (int) g.compress_ratios.size() != g.n_layers || g.n_embd <= 0 || g.n_ff <= 0 ||
-        g.n_vocab <= 0 || g.context_length <= 0 || g.n_dense < 0 || g.n_dense > g.n_layers || g.window <= 0 ||
+        g.n_vocab <= 0 || g.context_length <= 0 || g.n_dense < 0 || g.n_dense >= g.n_layers || g.window <= 0 ||
         g.hca_heads <= 0 || g.hca_o_groups <= 0 || (g.hca_heads % g.hca_o_groups) != 0 || g.mla_heads <= 0 ||
         g.n_used <= 0 || g.n_used > 32 || g.n_used > g.n_expert || g.n_ff_exp <= 0 || g.n_latent <= 0 ||
         g.idx_heads <= 0 || g.idx_heads > layout::kIdxMaxHeads || g.idx_top_k <= 0 || g.sinkhorn_iters <= 0) {

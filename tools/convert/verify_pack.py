@@ -345,8 +345,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     toks = kv.get("tokenizer.ggml.tokens") or []
     if len(toks) != int(kv.get("hy_v4_flash.vocab_size", len(toks))):
         bad(f"vocabulary of {len(toks)} tokens, vocab_size {kv.get('hy_v4_flash.vocab_size')}")
-    for f in ("tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json",
-              "tokenizer/chat_template.jinja", "meta"):
+    needed = ["tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json", "meta"]
+    if kv.get("tokenizer.chat_template"):
+        needed.append("tokenizer/chat_template.jinja")
+    for f in needed:
         if f not in m.sections:
             bad(f"no {f} section")
     if "tokenizer/vocab.json" in m.sections:

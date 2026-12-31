@@ -12,6 +12,7 @@ import uuid
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
 from serve.service import Service
+from serve.util.text import utf8_safe
 
 
 def checked_return_progress(req: dict) -> bool:
@@ -134,13 +135,13 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": utf8_safe(ev.text)}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
+                arguments = utf8_safe(json.dumps(ev.call.arguments, ensure_ascii=False))
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                                             "function": {"name": ev.call.name, "arguments": arguments}}]})
                 calls += 1
         else:
             # a call whose final tool_call never came was cut off: not "tool_calls"

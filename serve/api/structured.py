@@ -1,5 +1,6 @@
 """JSON response formats: the request is checked here; the engine enforces the schema with a grammar."""
 import json
+import math
 
 
 def check_format(response_format) -> bool:
@@ -21,21 +22,23 @@ def check_format(response_format) -> bool:
         raise ValueError("response_format.json_schema needs a schema object")
     if not isinstance(spec.get("name"), str) or not spec["name"]:
         raise ValueError("response_format.json_schema needs a name")
-    if "strict" in spec and not isinstance(spec["strict"], bool):
+    if spec.get("strict") is not None and not isinstance(spec["strict"], bool):
         raise ValueError("response_format.json_schema.strict must be boolean")
     if spec["schema"].get("type") != "object":
         raise ValueError("response_format schema must have type object at its root")
 
-    def check_refs(node):
+    def check_node(node):
         if isinstance(node, dict):
             for key, value in node.items():
                 if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
                     raise ValueError("response_format supports only local schema references (#...)")
-                check_refs(value)
+                check_node(value)
         elif isinstance(node, list):
             for value in node:
-                check_refs(value)
-    check_refs(spec["schema"])
+                check_node(value)
+        elif isinstance(node, float) and not math.isfinite(node):
+            raise ValueError("response_format schema has a number that is not finite")
+    check_node(spec["schema"])
     return True
 
 

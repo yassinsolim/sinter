@@ -21,7 +21,12 @@ from test_convert_glm5next import Glm5NextTest  # noqa: E402
 
 def build(out: str, quant_dense: bool = False, embed_type: str = "F32") -> Path:
     out = Path(out)
-    tmp = Path(tempfile.mkdtemp())
+    with tempfile.TemporaryDirectory() as tmp:
+        convert_tiny(Path(tmp), out, quant_dense, embed_type)
+    return out
+
+
+def convert_tiny(tmp: Path, out: Path, quant_dense: bool, embed_type: str) -> None:
     # runnable=True: the geometry-shaped form, so a session test can run a real forward on it. The converter's own
     # test keeps the placeholder blobs it asserts byte layouts against. Its routed experts are i-quant (IQ2_XXS
     # gate/up, IQ3_XXS down) like the release pack's, because those are the only ones the tier can compute.
@@ -43,7 +48,6 @@ def build(out: str, quant_dense: bool = False, embed_type: str = "F32") -> Path:
         profile=None, profile_from=None, hc8=None, name="GLM-Tiny", compat_bf16=False, no_vision=False, force=True,
         sections_from=None))()
     convert.convert(args)
-    return out
 
 
 def main(argv):

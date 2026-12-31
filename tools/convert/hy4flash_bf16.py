@@ -367,8 +367,9 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
     job = Job(w)
     hist = [None]
     ok = False
-    pool = None if dry else multiprocessing.Pool(a.workers)
+    pool = None
     try:
+        pool = None if dry else multiprocessing.Pool(a.workers)
         with tempfile.TemporaryDirectory() as tmp:
             print("planning sections:" if dry else "writing sections:", flush=True)
             for p in export_tokenizer(model.paths[0], Path(tmp)):

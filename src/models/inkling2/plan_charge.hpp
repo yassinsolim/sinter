@@ -84,17 +84,17 @@ int64_t fit_context(int64_t want, uint64_t room, int64_t step, PoolAt&& pool_at)
         return pool + vmm_margin(pool) <= room;
     };
     if (fits(want)) return want;
-    int64_t lo = 0, hi = want;
+    // the search stays on the grid; its upper end, at or past `want`, does not fit
+    int64_t lo = 0, hi = (want + step - 1) / step * step;
     while (hi - lo > step) {
         const int64_t mid = (lo + hi) / 2 / step * step;
-        if (mid <= lo) break;
         if (fits(mid)) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    return lo >= step ? lo : 0;
+    return lo;
 }
 
 }  // namespace basalt::models::inkling2

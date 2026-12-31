@@ -377,6 +377,66 @@ class Inkling2GgufTest(unittest.TestCase):
             self.assertIn("0 40 40 ", m.read("experts.layout").decode())
             self.assertTrue(m.verify("experts"))
 
+    def test_out_over_an_input_is_refused(self):
+        """--force replaces an old pack, never the GGUF or the projector the conversion reads."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, mmproj = td / "tiny.gguf", td / "mmproj.gguf"
+            _write_synthetic_inkling2_gguf(src, "Q8_0")
+            mmproj.write_bytes(b"GGUF projector")
+            for out in (src, mmproj):
+                before = out.read_bytes()
+                r = self._run_convert(src, out, "--mmproj", str(mmproj))
+                self.assertNotEqual(r.returncode, 0, out.name)
+                self.assertIn("is also an input", r.stderr)
+                self.assertEqual(out.read_bytes(), before)
+
+    @needs_regex
+    def test_no_vision_leaves_the_projector_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out, mmproj = td / "tiny.gguf", td / "tiny.basalt", td / "mmproj.gguf"
+            _write_synthetic_inkling2_gguf(src, "Q8_0")
+            mmproj.write_bytes(b"GGUF projector")
+            r = self._run_convert(src, out, "--mmproj", str(mmproj), "--no-vision")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            m = ModelFile(out)
+            self.assertNotIn("vision/mmproj", m.sections)
+            self.assertNotIn("vision", json.loads(m.read("meta")))
+
+    @needs_regex
+    def test_a_non_finite_value_is_refused(self):
+        """A NaN has no Q8_0 code: the projection is refused by name."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny.gguf", td / "tiny.basalt"
+            _write_synthetic_inkling2_gguf(src, "BF16")
+            g = GGUFFile(src)
+            at = next(g.data_start + t.offset for t in g.tensors if t.name == "blk.0.attn_q.weight")
+            raw = bytearray(src.read_bytes())
+            raw[at:at + 2] = b"\xc0\x7f"
+            src.write_bytes(raw)
+            r = self._run_convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertRegex(r.stderr, r"blk\.0\.\S+ holds a non-finite value")
+            self.assertFalse(out.exists())
+
+    def test_nvfp4_experts_of_another_size_are_refused(self):
+        """The blobs are cut at the metadata's expert count and widths, so the tensors must match them."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny.gguf", td / "tiny.basalt"
+            _write_synthetic_inkling2_gguf(src, "NVFP4")
+            raw = src.read_bytes()
+            key = b"inkling2_loop.expert_feed_forward_length"
+            at = raw.index(key) + len(key) + 4      # past the value's type
+            inter = int.from_bytes(raw[at:at + 4], "little")
+            src.write_bytes(raw[:at] + (inter * 2).to_bytes(4, "little") + raw[at + 4:])
+            r = self._run_convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("layer 0 gate_up experts", r.stderr)
+            self.assertFalse(out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

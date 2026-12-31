@@ -12,6 +12,8 @@ import time
 import uuid
 from collections import deque
 
+from serve.util.text import utf8_safe
+
 RECORDS = 100                  # requests kept in memory, per model
 CHARS = 131072                 # per field (input, output, reasoning, response, each tool call's arguments)
 TOOLS = 128                    # offered tools kept per request
@@ -442,15 +444,26 @@ def clear(services) -> dict:
     return {"remaining": sum(svc.monitor.clear() for svc in services)}
 
 
+def _encodable(value):
+    """`value` (JSON data) with every string UTF-8 encodable: a client's text can hold lone surrogates."""
+    if isinstance(value, str):
+        return utf8_safe(value)
+    if isinstance(value, dict):
+        return {_encodable(key): _encodable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_encodable(item) for item in value]
+    return value
+
+
 def gather(services, request_id: str | None = None):
     """The monitor's answer over every configured model: one list, newest first, each record naming its model."""
     if request_id:
         for svc in services:
             found = svc.monitor.snapshot(request_id)
             if found is not None:
-                return found
+                return _encodable(found)
         return None
     parts = [svc.monitor.snapshot() for svc in services]
     requests = sorted((r for part in parts for r in part["requests"]), key=lambda r: r["started_at"], reverse=True)
-    return {"requests": requests,
+    return {"requests": _encodable(requests),
             "in_flight": sum(part["in_flight"] for part in parts), "capacity": RECORDS * len(services)}

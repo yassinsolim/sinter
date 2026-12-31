@@ -190,6 +190,13 @@ class PoolRouting(Base):
         self.assertEqual([r["id"] for r in snap["slots"]], [2, 3])
         self.assertEqual(self.get("/slots")[1], snap["slots"])
 
+    def test_telemetry_adds_up_a_shown_pools_speeds(self):
+        primary = self.svcs["A"]
+        first, second = self.router.pools[primary]
+        self.router.current = primary
+        first._tok_s, second._tok_s = lambda: 10.0, lambda: 30.0
+        self.assertEqual(self.router.telemetry_extra()["tok_s"], 40.0)
+
     def test_pool_concurrency_and_swap(self):
         replies = {}
         self.engines["A"].release.clear()

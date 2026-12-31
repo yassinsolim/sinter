@@ -18,6 +18,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/prefill/expert_groups.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -41,15 +42,6 @@ constexpr uint64_t kReduceHeadroom = 32ull << 20;
 int64_t max_launches(const PeerShare::Dims& d) {
     // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
     return (d.max_rows + d.launch_rows - 1) / d.launch_rows + d.n_expert + 1;
-}
-
-// The groups of `experts`: [first, end) runs of at most `per` experts, a new one also at an expert that starts one.
-std::vector<std::pair<size_t, size_t>> cut_groups(const std::vector<PeerShare::Expert>& experts, int per) {
-    std::vector<std::pair<size_t, size_t>> g;
-    for (size_t i = 0; i < experts.size(); ++i)
-        if (g.empty() || experts[i].group || i - g.back().first == (size_t) per) g.push_back({i, i + 1});
-        else g.back().second = i + 1;
-    return g;
 }
 
 }  // namespace
@@ -515,7 +507,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     std::vector<Group> groups;
     int64_t r = 0, nb = 0;
     const int64_t max_b = max_launches(d) * (d.launch_experts + 1);
-    for (const auto& [i0, i1] : cut_groups(experts, d.launch_experts)) {
+    for (const auto& [i0, i1] : cut_groups(experts, d.launch_experts, prepared > 0 ? m.prepared_blobs.size() : 0)) {
         Group g;
         g.i0 = i0;
         g.i1 = i1;

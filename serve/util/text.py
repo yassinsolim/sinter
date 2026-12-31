@@ -7,6 +7,13 @@ import re
 
 IM_END = "<|im_end|>"
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def utf8_safe(text: str) -> str:
+    """`text` with each lone surrogate, which UTF-8 cannot encode, replaced by U+FFFD."""
+    return _SURROGATE.sub("\ufffd", text)
+
 
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""

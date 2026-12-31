@@ -248,6 +248,12 @@ int run_draft_policy_test() {
               "observe_cost: learns flat resident cost curve across early windows");
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
     }
+    {
+        const DraftPolicy p(DraftPolicy::kMaxT);
+        bool rising = true;
+        for (int t = 2; t <= DraftPolicy::kMaxT; ++t) rising = rising && p.cost_ms(t) > p.cost_ms(t - 1);
+        check(rising, "cost_ms: every wider window costs more before any measurement");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

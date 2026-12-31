@@ -155,6 +155,8 @@ bool normalize_speculation_options(Options& o) {
         o.mtp.clear();
         o.dflash2.clear();
     }
+    // a wider drafter window than one sequence's verify rows would be refused at the first draft
+    o.spec = std::min(o.spec, basalt::kernels::kVerifySegMaxT);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.

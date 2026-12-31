@@ -196,6 +196,14 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(gather([a.svc, b.svc], two["id"])["id"], two["id"])
         self.assertIsNone(gather([a.svc, b.svc], "deadbeef0000"))
 
+    def test_gather_replaces_lone_surrogates(self):
+        mon = _monitor()
+        mon.svc.monitor = mon
+        rec = mon.begin("/v1/chat/completions", {"model": "x\ud83d", "messages": [{"role": "user", "content": "\ude00"}]})
+        mon.finish()
+        for got in (gather([mon.svc]), gather([mon.svc], rec["id"])):
+            self.assertIn("\ufffd", json.dumps(got, ensure_ascii=False).encode("utf-8").decode("utf-8"))
+
     def test_clear_drops_finished_keeps_running_until_they_finish(self):
         a, b = _monitor(), _monitor()
         a.svc.monitor, b.svc.monitor = a, b
