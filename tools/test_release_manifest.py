@@ -71,3 +71,10 @@ def test_stray_file_missing_sidecar_and_empty_folder(tmp_path):
     empty.mkdir()
     with pytest.raises(ValueError, match="no files"):
         rm.manifest("v1.2.3", SHA, empty, meta, 580)
+
+
+def test_archive_of_another_version_is_refused(tmp_path):
+    a, meta = folder(tmp_path)
+    (a / "basalt-v1.2.2-linux-x64.tar.gz").write_bytes(b"old")
+    with pytest.raises(ValueError, match="basalt-v1.2.2-linux-x64.tar.gz is not a release archive"):
+        rm.manifest("v1.2.3", SHA, a, meta, 580)

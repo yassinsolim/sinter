@@ -1,17 +1,25 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
-reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
+reader, the role masks (Gemma 4, Qwen4) and the smoke slice, and for the tools that compare two builds' scores
+(forced_score_agreement, distribution_agreement, ppl_gate's carryover). CPU only; vLLM is not needed."""
+import contextlib
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from safetensors.numpy import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 import common  # noqa: E402
+import distribution_agreement  # noqa: E402
+import forced_score_agreement  # noqa: E402
+import ppl_gate  # noqa: E402
 import score  # noqa: E402
 
 # Two conversations: BOS plus assistant tokens (roles 0 1 1 1 and 0 1 1). Rows exist where the next token has a role.
@@ -295,6 +303,83 @@ class RolesTest(unittest.TestCase):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long
         self.assertEqual(common.smoke_convs(off), [0, 20, 40])
         self.assertEqual(common.smoke_convs(off, stride=20, max_len=50), [])
+
+
+class BuildAgreementTest(unittest.TestCase):
+    """Two builds compared on engine output that is not finite, not the same length, or has no runner-up."""
+
+    def run_main(self, tool, patched, fake):
+        with tempfile.TemporaryDirectory() as d:
+            ids = Path(d) / "ids"
+            ids.write_text("1 2 3")
+            out = io.StringIO()
+            with mock.patch.object(tool, patched, fake), contextlib.redirect_stdout(out), \
+                    mock.patch.object(sys, "argv", ["tool", "REF", "NEW", "--model", "m", "--tokens-file", str(ids)]):
+                return tool.main(), out.getvalue()
+
+    def forced(self, ref_rows, new_rows):
+        def session(binary, args, out_path, script):
+            if "--ppl-out" in args:
+                rows = ref_rows if binary == "REF" else new_rows
+                Path(args[args.index("--ppl-out") + 1]).write_text("".join(f"{r}\n" for r in rows))
+                return ["DONE"]
+            return ["T 4", "DONE"]
+        return self.run_main(forced_score_agreement, "session", session)
+
+    def test_forced_score_verdict(self):
+        ref = ["1\t2\t0.5\t9.0\t2:-0.5", "2\t3\t0.5\t9.0\t3:-0.5", "3\t4\t0.5\t9.0\t4:-0.5"]
+        code, text = self.forced(ref, ref)
+        self.assertEqual(code, 0)
+        self.assertIn("OK (numeric noise)", text)
+        for bad in ("nan", "inf"):
+            code, text = self.forced(ref, [ref[0], f"2\t3\t{bad}\t{bad}\t3:-{bad}", ref[2]])
+            self.assertEqual(code, 0)
+            self.assertIn("CORRUPTION", text)
+            self.assertIn("at position 2", text)
+        code, text = self.forced([ref[0], "2\t3\tinf\t9.0\t3:-inf"], [ref[0], "2\t3\tinf\t9.0\t3:-inf"])
+        self.assertIn("CORRUPTION", text)                      # inf - inf is nan, not agreement
+        code, text = self.forced(ref, [ref[0], ref[1], "3\t4\t0.5\t9.0\t4:nan"])
+        self.assertIn("CORRUPTION", text)                      # only an alternative's logprob is nan
+        self.assertIn("over a shared token: nan", text)
+
+    def test_forced_score_refuses_a_build_that_scored_other_positions(self):
+        ref = ["1\t2\t0.5\t9.0\t2:-0.5", "2\t3\t0.5\t9.0\t3:-0.5"]
+        code, text = self.forced(ref, ref[:1])
+        self.assertEqual(code, 2)
+        self.assertNotIn("OK (numeric noise)", text)
+
+    def distribution(self, ref, new):
+        return self.run_main(distribution_agreement, "run_one", lambda binary, *_: ref if binary == "REF" else new)
+
+    def test_distribution_reports_nan(self):
+        def row(lp):
+            return {"token": 4, "logprob": -0.1, "alts": {4: -0.1, 5: lp}}
+        code, text = self.distribution([row(-3.0), row(-3.0)], [row(-3.5), row(float("nan"))])
+        self.assertEqual(code, 0)
+        self.assertIn("the largest |dlogprob| over a shared token: nan", text)
+        self.assertIn("the KLD: mean nan, max nan", text)
+
+    def test_distribution_measures_the_first_divergence_between_the_builds(self):
+        ref = [{"token": 4, "logprob": -0.5, "alts": {4: -0.5, 5: -1.0}}]
+        new = [{"token": 5, "logprob": -0.25, "alts": {5: -0.25, 4: -2.5}}]
+        code, text = self.distribution(ref, new)
+        self.assertEqual(code, 0)
+        self.assertIn("the winner's logprob in the two builds: 2 apart", text)
+
+    def test_distribution_without_a_runner_up(self):
+        rows = [{"token": 4, "logprob": -0.1, "alts": {4: -0.1}}]
+        code, text = self.distribution(rows, rows)
+        self.assertEqual(code, 0)
+        self.assertIn("the same argmax: 1/1", text)
+
+    def test_carryover_reports_nan(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = Path(d) / "rows.tsv"
+            rows.write_text("".join(f"0\t{pos}\t7\t{nll}\t1\t0\t1\t7\t7\t0\n"
+                                    for pos, nll in ((256, "1.0"), (257, "2.0"), (256, "1.5"), (257, "nan"))))
+            text = ppl_gate.carryover(str(rows), 2)
+        self.assertIn("max |d nll| nan", text)
+        self.assertIn("(chunk 0 pos 257)", text)
 
 
 if __name__ == "__main__":

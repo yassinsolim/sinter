@@ -19,11 +19,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ppl_gate import _max_or_nan  # noqa: E402
 
 
 def read_ids(path: Path) -> list[int]:
@@ -129,40 +133,35 @@ def main() -> int:
                 got[pos] = {"target": int(parts[1]), "nll": float(parts[2]), "alts": alts}
             rows[tag] = got
 
-    common = sorted(set(rows["ref"]) & set(rows["new"]))
-    if not common:
-        print("  the two builds scored no common position")
+    if set(rows["ref"]) != set(rows["new"]):
+        print(f"  the two builds scored different positions: {len(rows['ref'])} and {len(rows['new'])}")
         return 2
-    max_nll = 0.0
-    max_lp = 0.0
-    at_max = None
+    if not rows["ref"]:
+        print("  the two builds scored no position")
+        return 2
+    d_nll = {}
+    d_lp = [0.0]
     flips = []
-    for pos in common:
+    for pos in sorted(rows["ref"]):
         r, n = rows["ref"][pos], rows["new"][pos]
-        d_nll = abs(r["nll"] - n["nll"])
-        if d_nll > max_nll:
-            max_nll = d_nll
-            at_max = pos
-        shared = set(r["alts"]) & set(n["alts"])
-        for tid in shared:
-            d = abs(r["alts"][tid] - n["alts"][tid])
-            if d > max_lp:
-                max_lp = d
+        d_nll[pos] = abs(r["nll"] - n["nll"])
+        d_lp += [abs(r["alts"][tid] - n["alts"][tid]) for tid in set(r["alts"]) & set(n["alts"])]
         # the target's own logprob: the one that matters
         rt = r["alts"].get(r["target"])
         nt = n["alts"].get(n["target"])
         if rt is not None and nt is not None:
-            d = abs(rt - nt)
-            if d > max_lp:
-                max_lp = d
+            d_lp.append(abs(rt - nt))
         if r["target"] != n["target"]:
             flips.append(pos)
 
-    print(f"  the positions compared: {len(common)}")
+    max_nll, max_lp = _max_or_nan(d_nll.values()), _max_or_nan(d_lp)
+    at_max = next(pos for pos, d in d_nll.items() if d == max_nll or math.isnan(d))
+    print(f"  the positions compared: {len(d_nll)}")
     print(f"  the largest |dNLL| (the whole row's log-partition): {max_nll:.4g} at position {at_max}")
     print(f"  the largest |dlogprob| over a shared token: {max_lp:.4g}")
     print(f"  the positions whose target differs: {len(flips)} {flips[:8]}")
-    verdict = "OK (numeric noise)" if max_nll < 0.05 else ("SUSPECT" if max_nll < 1.0 else "CORRUPTION")
+    finite = math.isfinite(max_nll) and math.isfinite(max_lp)
+    verdict = ("CORRUPTION" if not finite or max_nll >= 1.0 else "SUSPECT" if max_nll >= 0.05 else "OK (numeric noise)")
     print(f"  the verdict: {verdict}")
     return 0
 
