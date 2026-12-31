@@ -270,10 +270,11 @@ def checkpoint(fill, hidden=4):
 
 
 class Checkpoints:
-    """urlopen for several checkpoints, by the URL's `/ORG/NAME/resolve/REVISION/`; 404 for any other."""
+    """urlopen for several checkpoints, by the URL's `/ORG/NAME/resolve/REVISION/`; 404 for any other. `commit`: the one
+    the server says it serves."""
 
-    def __init__(self, repos):
-        self.repos = repos
+    def __init__(self, repos, commit=None):
+        self.repos, self.commit = repos, commit
 
     def __call__(self, req, timeout=None):
         for base, files in self.repos.items():
@@ -281,7 +282,7 @@ class Checkpoints:
                 body = files[req.full_url.rsplit("/", 1)[1]]
                 rng = req.get_header("Range")
                 if rng is None:
-                    return Response(body, 200, {})
+                    return Response(body, 200, {"X-Repo-Commit": self.commit} if self.commit else {})
                 a, b = map(int, rng.split("=")[1].split("-"))
                 return Response(body[a:b + 1], 206, {"Content-Range": "bytes %d-%d/%d" % (a, b, len(body))})
         raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
@@ -297,6 +298,13 @@ class Identity(FetchCase):
 
     def state(self):
         return {str(p.relative_to(self.out)): p.read_bytes() for p in sorted(self.out.rglob("*")) if p.is_file()}
+
+    def test_a_branch_that_moved_since_the_last_run_is_fetched_whole(self):
+        for commit, fill, only in (("1" * 40, self.A, ["--only", "gate_up"]), ("2" * 40, self.B, [])):
+            files = checkpoint(fill)
+            repo = Checkpoints({"/Org/A/resolve/main/": files, "/Org/A/resolve/%s/" % commit: files}, commit)
+            self.run_main(repo, "fetch", "--repo", "Org/A", *only)
+        self.assert_is(self.B)
 
     def assert_is(self, fill):
         self.assertEqual((self.tensor(GU), self.tensor(DN)), (fill * 16, fill * 8))

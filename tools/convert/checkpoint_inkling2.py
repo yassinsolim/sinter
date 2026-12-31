@@ -181,6 +181,7 @@ VISION_GLOBAL = {
 }
 EXPERT_PARTS = ("w13_weight", "w13_weight_scale", "w13_weight_amax", "w13_weight_outer_scale_denominator",
                 "w2_weight", "w2_weight_scale", "w2_weight_amax", "w2_weight_outer_scale_denominator")
+LOOP_QUERIES = ("model.llm.middle_cycle_cross_pass_queries", "model.llm.middle_cycle_cross_pass_kv_queries")
 METHODS = {"id": "as stored", "conv": "[C, 1, K] -> [C, K]", "flip": "[K, C] (row 0 the current token) -> [C, K] reversed",
            "vocab": "rows past the vocabulary dropped", "stack": "per core layer (q, k, v, mlp) message queries"}
 
@@ -350,7 +351,7 @@ class Plan:
                 name = f"blk.{l}.{'attn' if mq.group(1) == 'attn' else 'ffn'}_res_query.weight"
                 self._add(name, "F32", k, "id", list(reversed(shape)), dt)
                 continue
-            if k in ("model.llm.middle_cycle_cross_pass_queries", "model.llm.middle_cycle_cross_pass_kv_queries"):
+            if k in LOOP_QUERIES:
                 n_core = self.core[1] - self.core[0]
                 if dt != "F32" or shape != [2 * n_core, self.h]:
                     raise S.ConvertError(f"{k} is {dt} {shape}, expected F32 {[2 * n_core, self.h]}")
@@ -399,7 +400,7 @@ class Plan:
         self._check_complete(tc)
 
     def _add(self, gname, form, src, how, ne, dt):
-        if dt not in ("BF16", "F32") or (form == "BF16" and dt != "BF16"):
+        if dt != "BF16" and (form, dt) != ("F32", "F32"):
             raise S.ConvertError(f"{src} is {dt}, expected BF16" + (" or F32" if form == "F32" else ""))
         if form == "Q8" and (len(ne) != 2 or ne[0] % 32):
             raise S.ConvertError(f"{src}: rows of {ne[0]} values cannot be Q8_0")
@@ -424,7 +425,7 @@ class Plan:
             if l > 0:
                 need.append(f"blk.{l}.attn_res_query.weight")
             need.append(f"blk.{l}.ffn_res_query.weight")
-        missing = [n for n in need if n not in self.tensors]
+        missing = [n for n in need if n not in self.tensors] + [k for k in LOOP_QUERIES if k not in self.ck.t]
         if missing:
             raise S.ConvertError(f"the checkpoint lacks {len(missing)} tensors the engine reads: " + ", ".join(missing[:8]))
         mc = None if self.skip_dspark else (self.ck.config.get("mtp_config") or {})
@@ -441,8 +442,7 @@ class Plan:
         t = self.tensors[name]
         if t.how == "stack":   # core layer start + i mixes its q, k, v and mlp messages with these four queries
             i = int(name.split(".")[1]) - self.core[0]
-            q = self.ck.values("model.llm.middle_cycle_cross_pass_queries")
-            kv = self.ck.values("model.llm.middle_cycle_cross_pass_kv_queries")
+            q, kv = (self.ck.values(k) for k in LOOP_QUERIES)
             return np.ascontiguousarray(np.stack([q[2 * i], kv[2 * i], kv[2 * i + 1], q[2 * i + 1]]), dtype=np.float32)
         x = self.ck.values(t.src)
         if t.how == "conv":
@@ -625,11 +625,11 @@ def model_kv(ck: C.Checkpoint, name: str | None, dflash2: Dflash2 | None = None)
     local = set(int(x) for x in tc["local_layer_ids"])
     loop = tc["loop_config"]
     kv = {"general.architecture": ARCH, "general.type": "model"}
-    if "top_k" in gen:
+    if gen.get("top_k") is not None:
         kv["general.sampling.top_k"] = int(gen["top_k"])
-    if "top_p" in gen:
+    if gen.get("top_p") is not None:
         kv["general.sampling.top_p"] = C.f32(gen["top_p"])
-    if "temperature" in gen:
+    if gen.get("temperature") is not None:
         kv["general.sampling.temp"] = C.f32(gen["temperature"])
     if name:
         kv["general.name"] = name

@@ -244,6 +244,17 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(ModelFile(str(out)).read("data"), b"first")
         self.assertFalse(first.exists() or second.exists())
 
+    def test_a_pack_that_cannot_be_published_is_kept(self):
+        out = self.t / "blocked.basalt"
+        partial, w = S.stage_pack(out)
+        w.add_bytes("data", b"finished")
+        w.close()
+        with mock.patch.object(S.os, "replace", side_effect=PermissionError(13, "in use")):
+            with self.assertRaisesRegex(SystemExit, re.escape(str(partial))):
+                S.publish_pack(partial, out, force=True)
+        self.assertEqual(ModelFile(str(partial)).read("data"), b"finished")
+        self.assertFalse(out.exists())
+
     # ---------------------------------------------------------------- refusals and options
     def test_no_vision_and_overwrite(self):
         convert.convert(self.args(no_vision=True))

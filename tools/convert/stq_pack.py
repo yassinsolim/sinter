@@ -588,6 +588,8 @@ def build_pack(
             if sec_sz >= 100 << 20:
                 print(f"Copying section '{sec_name}' ({sec_sz / 1024**3:.2f} GiB) from {base_path.name}...", flush=True)
             w.add_file(sec_name, sec_path, sec_off, sec_sz)
+            if w.entries[-1][3] != mf.sections[sec_name][2]:
+                raise IOError(f"{base_path}: copied '{sec_name}' section SHA-256 does not match header")
 
         if engram_mf is not None and not wrote_engram:
             copy_engram()

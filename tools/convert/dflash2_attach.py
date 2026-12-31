@@ -43,10 +43,11 @@ def die(msg: str):
 
 
 def rope_theta(cfg: dict) -> float:
-    """The drafter's RoPE base. transformers 5 writes rope_theta and rope_type under rope_parameters; older configs
-    keep rope_theta at the top level and rope_type under rope_scaling."""
+    """The drafter's RoPE base. transformers 5 writes the RoPE fields under rope_parameters; older configs keep
+    rope_theta and partial_rotary_factor at the top level and the type (rope_type, or type) under rope_scaling."""
     rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
-    if float(cfg.get("partial_rotary_factor", 1.0)) != 1.0 or rope.get("rope_type", "default") != "default":
+    factor = cfg.get("partial_rotary_factor", rope.get("partial_rotary_factor", 1.0))
+    if float(factor) != 1.0 or rope.get("rope_type", rope.get("type", "default")) != "default":
         die("the engine runs plain RoPE over the whole head")
     theta = cfg.get("rope_theta") or rope.get("rope_theta")
     if not theta:

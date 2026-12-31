@@ -198,6 +198,39 @@ class Fixture:
             self.tens[p + w + "_weight_scale"] = ("U8", (NE, rows, cols // 32), scales.tobytes())
 
 
+class RefusalTest(unittest.TestCase):
+    """What the plan and the metadata do with a checkpoint's odd values; no conversion runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.fx = Fixture(self.d)
+
+    def checkpoint(self):
+        write_safetensors(self.d / "model-00001-of-00001.safetensors", self.fx.tens)
+        return I.C.Checkpoint(self.d, side={"mtp.safetensors": "mtp."})
+
+    def plan(self):
+        return I.Plan(self.checkpoint())
+
+    def test_an_f32_projection_is_refused(self):   # its Q8_0 rows are read as BF16
+        self.plan()
+        self.fx.f32("model.llm.layers.0.attn.wq_du.weight", (NH * HD, H))
+        with self.assertRaisesRegex(S.ConvertError, r"wq_du\.weight is F32, expected BF16$"):
+            self.plan()
+
+    def test_a_missing_loop_query_is_refused(self):
+        del self.fx.tens["model.llm.middle_cycle_cross_pass_kv_queries"]
+        with self.assertRaisesRegex(S.ConvertError, "lacks 1 tensors.*middle_cycle_cross_pass_kv_queries"):
+            self.plan()
+
+    def test_null_sampling_defaults_are_left_out(self):
+        (self.d / "generation_config.json").write_text(json.dumps({"temperature": 1.0, "top_k": None, "top_p": None}))
+        kv = I.model_kv(self.checkpoint(), None)
+        self.assertEqual({k: v for k, v in kv.items() if k.startswith("general.sampling.")}, {"general.sampling.temp": 1.0})
+
+
 @needs_regex
 class ConvertTest(unittest.TestCase):
     @classmethod

@@ -257,6 +257,14 @@ class Bf16ExpertsTest(unittest.TestCase):
         tail = np.frombuffer(per[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
         self.assertEqual(tail[1], s2)
 
+    def test_expert_stats_that_are_no_archive_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "stats.npz"
+            np.savez(p, x2_0=np.ones((2, 4)))
+            p.write_bytes(p.read_bytes()[:100])
+            with self.assertRaisesRegex(S.ConvertError, "--expert-stats"):
+                C.expert_stats(str(p), 1, 2, 4, 4)
+
     def test_expert_stats_weigh_each_column(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -469,6 +477,20 @@ class StandalonePackTest(unittest.TestCase):
             ple = meta["tensors"]["per_layer_token_embd.weight"]
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
+
+    def test_a_missing_last_table_shard_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            spec = Q.Spec.from_text_config(FIXTURE["base"]["config"])
+            build(d, drop=(PREFIX + f"layers.{spec.ple_layers[0]}.ple.ple_embedding.ngram_embedding."
+                           f"shard_{spec.ple_parts - 1}.weight",))
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "1"], capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("a shard is missing", run.stderr)
+            self.assertFalse(out.exists())
 
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
@@ -691,9 +713,9 @@ class Fp8PleTableRecordTest(unittest.TestCase):
         dim, rows = 128, 4
         stem = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         scale = np.array([0.5], np.float32)
+        raw = {"BF16": bf16(scale), "F16": scale.astype("<f2"), "F32": scale}[scale_dtype].tobytes()
         tens = {stem + "shard_0.weight": ("F8_E4M3", (rows, dim), np.full((rows, dim), 0x38, np.uint8).tobytes()),
-                stem + "weight_scale": (scale_dtype, (1,),
-                                        bf16(scale).tobytes() if scale_dtype == "BF16" else scale.tobytes())}
+                stem + "weight_scale": (scale_dtype, (1,), raw)}
         write_safetensors(d / "model-00001-of-00001.safetensors", tens)
         return S.PleFp8([d / "model-00001-of-00001.safetensors"], quant=quant, dim=dim)
 

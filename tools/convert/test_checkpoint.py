@@ -516,6 +516,13 @@ class TruncationTest(unittest.TestCase):
             with self.assertRaises(S.ConvertError):
                 S.read_safetensors_header(p)
 
+    def test_a_tensor_shorter_than_its_shape_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "x.safetensors"
+            write_safetensors(p, {"a": ("BF16", (4,), b"\1" * 6), "b": ("F32", (2,), b"\2" * 8)})
+            with self.assertRaisesRegex(S.ConvertError, "a holds 6 bytes"):
+                S.read_safetensors_header(p)
+
 
 class TokenizerKvTest(unittest.TestCase):
     def test_types_gaps_and_ids(self):

@@ -519,14 +519,18 @@ def attach_dspark(checkpoint_dir: str | pathlib.Path, pack_path: str | pathlib.P
         meta["dspark"] = dspark_meta
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         append_section(str(pack), SECTION, str(tmp_blob), new_meta, actual_undo)
+    except BaseException:
+        if os.path.isdir(actual_undo):
+            print(f"the attach failed; if {pack} no longer opens, restore it with --roll-back --undo-dir {actual_undo}",
+                  file=sys.stderr, flush=True)
+        raise
     finally:
         if tmp_blob.exists():
             tmp_blob.unlink()
-        if not owned_undo and work_dir.exists():
-            try:
-                work_dir.rmdir()
-            except OSError:
-                pass
+        try:
+            work_dir.rmdir()
+        except OSError:   # it holds the undo files
+            pass
 
     m2 = ModelFile(str(pack))
     if not m2.verify(SECTION) or not m2.verify("meta"):

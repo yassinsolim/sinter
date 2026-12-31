@@ -59,9 +59,11 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
         else:
             os.link(partial, out)               # create the destination name only if it is still absent
     except FileExistsError:
-        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
-    finally:
         partial.unlink(missing_ok=True)
+        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+    except OSError as e:                        # a pack open elsewhere, a filesystem without hard links
+        raise SystemExit(f"convert: cannot publish {out}: {e}; the finished pack is kept as {partial}") from None
+    partial.unlink(missing_ok=True)             # the staging name os.link leaves
 
 
 FLOAT = {"BF16", "F32", "F16"}
@@ -72,6 +74,9 @@ EXPERT_ANY_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.")
 STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix"})
 UNSUPPORTED_META_PREFIXES = frozenset({"macaq"})
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
+# safetensors dtypes -> bytes per value
+ITEMSIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U64": 8, "U32": 4,
+            "U16": 2, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1}
 QWEN = for_architecture("qwen4exp")
 
 
@@ -607,7 +612,8 @@ def _ple_job(args):
 
 
 def read_safetensors_header(path):
-    """(header, offset of the data) of a safetensors file; refuses a file shorter than its header says."""
+    """(header, offset of the data) of a safetensors file; refuses a file shorter than its header says, and a tensor whose
+    byte range is not its shape's worth of values (readers take counts from the shape and would run into the next one)."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         raw = f.read(8)
@@ -624,6 +630,8 @@ def read_safetensors_header(path):
         a, b = v["data_offsets"]
         if not 0 <= a <= b:
             raise ConvertError(f"{path}: {k} has bad data offsets {a}..{b}")
+        if v["dtype"] in ITEMSIZE and b - a != (want := ITEMSIZE[v["dtype"]] * math.prod(v["shape"])):
+            raise ConvertError(f"{path}: {k} holds {b - a} bytes, but {v['dtype']} {v['shape']} is {want}")
         end = max(end, b)
     if 8 + n + end > size:
         raise ConvertError(f"{path}: truncated, its header covers {8 + n + end} bytes but the file has {size}")

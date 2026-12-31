@@ -248,6 +248,20 @@ class TestStqPack(unittest.TestCase):
                 "mixed n32/d26 expert line missing",
             )
 
+    def test_a_damaged_base_section_is_refused(self) -> None:
+        for section in ("engram", "gguf"):
+            with self.subTest(section), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                fx = _make_synthetic_pack_inputs(root)
+                with open(fx["base_path"], "r+b") as f:
+                    f.seek(ModelFile(str(fx["base_path"])).section(section)[0] + 5)
+                    byte = f.read(1)[0]
+                    f.seek(-1, 1)
+                    f.write(bytes([byte ^ 1]))
+                with self.assertRaisesRegex(IOError, f"'{section}'.*SHA-256"):
+                    sp.build_pack(fx["base_path"], fx["stq_lo"], root / "out.basalt", hybrid="none")
+                self.assertFalse(list(root.glob("*out.basalt*")))
+
     def test_engram_from_added_when_base_has_no_engram(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

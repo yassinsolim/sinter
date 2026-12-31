@@ -227,6 +227,25 @@ class Q6KRequantTest(unittest.TestCase):
             deq = self.dequant(g[ta["offset"]:ta["offset"] + ta["bytes"]]).reshape(a.shape)
             self.assertLess(np.sqrt(((deq - a) ** 2).mean()), 0.03 * a.std())
 
+    def test_pack_rewrite_refuses_a_damaged_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, out = Path(tmp) / "base.basalt", Path(tmp) / "out.basalt"
+            q = S.q8_0(np.ones((6, 512), np.float32))
+            w = ModelWriter(str(base))
+            w.add_parts("gguf", [q], 32)
+            w.add_bytes("experts", b"e" * 300)
+            w.add_bytes("meta", json.dumps({"tensors": {"blk.0.attn_qkv.weight": {
+                "type": "Q8_0", "type_id": 8, "shape": [512, 6], "bytes": len(q), "offset": 0}}}).encode())
+            w.close()
+            with open(base, "r+b") as f:
+                f.seek(ModelFile(str(base)).section("experts")[0] + 7)
+                f.write(b"E")
+            args = type("A", (), {"out": str(out), "requant_dense_q6k": str(base), "checkpoint": None, "workers": 1,
+                                  "force": False})
+            with self.assertRaisesRegex(SystemExit, "experts.*SHA-256"):
+                convert.requant_dense(args)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["base.basalt"])
+
     def test_pack_rewrite_preserves_own_section_tensors(self):
         rng = np.random.default_rng(7)
         a = (rng.standard_normal((6, 512)) * 0.03).astype(np.float32)

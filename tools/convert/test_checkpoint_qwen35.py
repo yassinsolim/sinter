@@ -830,6 +830,19 @@ class Qwen35DrafterTest(unittest.TestCase):
             for j in range(2):   # one [H][H] block per target layer
                 self.assertEqual(p.raw(f"dflash.fc.{j}.weight"), S.q8_0(np.ascontiguousarray(fc[:, j * H:(j + 1) * H]).reshape(-1)))
 
+    def test_an_f32_fc_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ck, dr = Path(tmp) / "ck", Path(tmp) / "dr"
+            ck.mkdir()
+            dr.mkdir()
+            Fixture(ck)
+            v = write_drafter(dr)
+            write_safetensors(dr / "model.safetensors", {
+                k: ("F32", x.shape, x.tobytes()) if k == "fc.weight" else
+                ("BF16", x.shape, (x.view(np.uint32) >> 16).astype("<u2").tobytes()) for k, x in v.items()})
+            with self.assertRaisesRegex(S.ConvertError, "fc.weight is F32"):
+                Q.Drafter(dr, C.Checkpoint(ck))
+
 
 class UBTreeDrafterTest(unittest.TestCase):
     def test_factor_tables_and_metadata(self):

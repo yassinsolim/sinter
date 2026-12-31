@@ -84,7 +84,8 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as e:
         print(f"{a.config}: {e}", file=sys.stderr)
         return 2
-    text = json.dumps(new, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    # a redirected stdout has the locale's encoding, not the UTF-8 the server reads: printed text stays ASCII
+    text = json.dumps(new, indent=2, sort_keys=True, ensure_ascii=not a.output) + "\n"
     if not a.output:
         sys.stdout.write(text)
         return 0

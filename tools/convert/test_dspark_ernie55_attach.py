@@ -3,6 +3,8 @@ attach, tensor roundtrip (FP8->Q8_0, BF16->BF16_T, BF16->Q8_0, VHA fold, split r
 SHA-256 verification, bit-for-bit rollback, and NaN/UE8M0-255 rejection."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import struct
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 
@@ -268,6 +271,34 @@ class TestDsparkErnie55Attach(unittest.TestCase):
             # Verify rollback restores original file bit-for-bit
             undo_append(str(pack_path), str(undo_dir))
             self.assertEqual(pack_path.read_bytes(), fx["orig_bytes"])
+
+    def test_a_failed_attach_leaves_no_work_folder(self):
+        def poison_scale(tensors):
+            key = "model.mtp.0.block_sparse_moe.experts.0.w1.weight_scale_inv"
+            dt, shape, raw = tensors[key]
+            tensors[key] = (dt, shape, b"\xff" + raw[1:])
+
+        with tempfile.TemporaryDirectory() as td:
+            fx = _build_mini_pack_and_ckpt(pathlib.Path(td), mutate=poison_scale)
+            before = sorted(p.name for p in pathlib.Path(td).iterdir())
+            with self.assertRaisesRegex(S.ConvertError, "255"):
+                D.attach_dspark(fx["ck_dir"], fx["pack_path"], workers=1)
+            self.assertEqual(sorted(p.name for p in pathlib.Path(td).iterdir()), before)
+
+    def test_a_failed_append_keeps_and_names_its_undo_folder(self):
+        def fail(_pack, _name, _src, _meta, undo_dir):
+            pathlib.Path(undo_dir).mkdir()
+            (pathlib.Path(undo_dir) / "header.bin").write_bytes(b"h")
+            raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(D, "append_section", fail):
+            fx = _build_mini_pack_and_ckpt(pathlib.Path(td))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaisesRegex(OSError, "disk full"):
+                D.attach_dspark(fx["ck_dir"], fx["pack_path"], workers=1)
+            undo = next(pathlib.Path(td).glob(".dspark_work_*")) / "undo"
+            self.assertTrue((undo / "header.bin").is_file())
+            self.assertIn(str(undo), err.getvalue())
 
     def test_rejects_mxfp4_ue8m0_scale_255(self):
         key = "model.mtp.0.block_sparse_moe.experts.0.w1.weight_scale_inv"

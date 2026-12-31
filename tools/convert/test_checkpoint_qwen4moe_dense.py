@@ -195,6 +195,24 @@ class DenseInt8Test(unittest.TestCase):
                 for name in b_.names():
                     self.assertEqual(o_.read(name), b_.read(name), (q, name))
 
+    @needs_regex
+    def test_splice_refuses_a_table_with_a_missing_last_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            whole, short, base, out = (Path(tmp) / n for n in ("whole", "short", "base.basalt", "out.basalt"))
+            whole.mkdir()
+            short.mkdir()
+            spec, _ = build(whole, "i8")
+            tokenizer_files(whole, spec.vocab)
+            self.convert(tmp, "--checkpoint", whole, "--out", base, "--ple-q", "iq4_nl")
+            build(short, "i8", drop=(PREFIX + f"layers.{spec.ple_layers[0]}.ple.ple_embedding.ngram_embedding."
+                                     f"shard_{spec.ple_parts - 1}.weight",))
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--splice", base,
+                                  "--ple-q", "iq4_nl", "--checkpoint", short, "--out", out, "--workers", "1"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("n-gram table is", run.stderr)
+            self.assertFalse(out.exists())
+
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)
         x[0, :4] = [127.0, -63.5, 0.5, -0.5]
