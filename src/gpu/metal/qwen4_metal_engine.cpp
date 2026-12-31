@@ -8,12 +8,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
-#include <fcntl.h>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "basalt/platform/file.hpp"
 namespace basalt::metal {
 namespace {
 
@@ -70,8 +67,8 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off, std::string& err) {
     auto* p = static_cast<uint8_t*>(dst);
     uint64_t done = 0;
     while (done < n) {
-        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(n - done, 64ull << 20));
-        const ssize_t r = ::pread(fd, p + done, chunk, static_cast<off_t>(off + done));
+        const uint64_t want = std::min<uint64_t>(n - done, 64ull << 20);
+        const int64_t r = basalt::platform::pread(fd, p + done, size_t(want), off + done);
         if (r <= 0) {
             err = "pread failed at offset " + std::to_string(off + done);
             return false;
@@ -255,30 +252,25 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     if (!mf_.load_meta(err)) return false;
     {
         auto hash_file_identity = [](const std::string& p) -> std::string {
-            struct stat st{};
-            if (::stat(p.c_str(), &st) != 0) return p + "|missing";
+            uint64_t size = 0;
+            if (!basalt::platform::file_size(p, size)) return p + "|missing";
             uint64_t h = 14695981039346656037ull;
             auto mix = [&](const void* data, size_t n) {
                 const auto* b = static_cast<const uint8_t*>(data);
                 for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
             };
-            const uint64_t meta[6] = {
-                uint64_t(st.st_size),
-                uint64_t(st.st_mtimespec.tv_sec), uint64_t(st.st_mtimespec.tv_nsec),
-                uint64_t(st.st_ctimespec.tv_sec), uint64_t(st.st_ctimespec.tv_nsec),
-                uint64_t(st.st_ino)
-            };
+            const uint64_t meta[2] = {size, size};
             mix(meta, sizeof(meta));
-            const int fd = ::open(p.c_str(), O_RDONLY);
+            const int fd = basalt::platform::open_fd_utf8(p);
             if (fd >= 0) {
                 std::vector<uint8_t> buf(65536);
-                const ssize_t r1 = ::pread(fd, buf.data(), buf.size(), 0);
-                if (r1 > 0) mix(buf.data(), size_t(r1));
-                if (st.st_size > 65536) {
-                    const ssize_t r2 = ::pread(fd, buf.data(), buf.size(), st.st_size - 65536);
-                    if (r2 > 0) mix(buf.data(), size_t(r2));
+                if (basalt::platform::pread(fd, buf.data(), buf.size(), 0) > 0) mix(buf.data(), buf.size());
+                if (size > buf.size()) {
+                    if (basalt::platform::pread(fd, buf.data(), buf.size(), size - buf.size()) > 0) {
+                        mix(buf.data(), buf.size());
+                    }
                 }
-                ::close(fd);
+                basalt::platform::close_fd(fd);
             }
             char hex[32];
             std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
@@ -490,9 +482,8 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
     p_df2_ring_app_  = dev_->get_pipeline("df2_kv_ring_append_f16");
     p_df2_attn_      = dev_->get_pipeline("df2_gqa_window_attn_f32");
     p_df2_copy_tap_  = dev_->get_pipeline("df2_copy_tap_f32");
-    const int fd = ::open(basalt_path.c_str(), O_RDONLY);
+    const int fd = basalt::platform::open_unbuffered(basalt_path);
     if (fd < 0) { err = "failed to open " + basalt_path; return false; }
-    ::fcntl(fd, F_NOCACHE, 1);
 
     auto load_section = [&](const char* name, MetalBuffer& dst) -> bool {
         const auto r = mf_.range(name);
@@ -506,24 +497,24 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
         !load_section("hc_fp8", buf_hc_fp8_) ||
         !load_section("head_i8", buf_head_i8_) ||
         !load_section("experts", buf_experts_)) {
-        ::close(fd);
+        basalt::platform::close_fd(fd);
         return false;
     }
 
     // Load token_embd.weight (Q8_0, 515 MiB) into host vector for instant CPU lookup
     const auto gguf_sec = mf_.range("gguf");
     const auto* ts = mf_.meta().get("tensors");
-    if (!ts) { ::close(fd); err = "meta missing tensors"; return false; }
+    if (!ts) { basalt::platform::close_fd(fd); err = "meta missing tensors"; return false; }
     if (const auto* te = ts->get("token_embd.weight")) {
         const uint64_t off = te->get("offset")->u64();
         const uint64_t sz  = te->get("bytes")->u64();
         token_embd_q8_0_.resize(sz);
         if (!pread_all(fd, token_embd_q8_0_.data(), sz, gguf_sec.offset + off, err)) {
-            ::close(fd);
+            basalt::platform::close_fd(fd);
             return false;
         }
     }
-    ::close(fd);
+    basalt::platform::close_fd(fd);
 
     // 8. Open direct-SSD PLE reader (pack IQ4_NL by default, or external lossless BF16/Q8_0 override, 0 RAM!)
     if (!ple_override_path_.empty()) {
@@ -537,12 +528,12 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
             ple_format_ = 0u;
             ple_row_bytes_ = (cfg_.ple_dim / 32u) * 18u;  // 72 bytes for hd=128
         }
-        struct stat pst{};
-        if (::stat(ple_override_path_.c_str(), &pst) != 0 || pst.st_size <= 0) {
+        uint64_t ple_bytes = 0;
+        if (!basalt::platform::file_size(ple_override_path_, ple_bytes) || ple_bytes == 0) {
             err = "ple override file not found: " + ple_override_path_;
             return false;
         }
-        const uint64_t n_rows = uint64_t(pst.st_size) / ple_row_bytes_;
+        const uint64_t n_rows = ple_bytes / ple_row_bytes_;
         if (const auto* ple_t = ts->get("per_layer_token_embd.weight")) {
             const uint64_t pack_rows = ple_t->get("bytes")->u64() / ((cfg_.ple_dim / 32u) * 18u);
             if (n_rows != pack_rows) {
@@ -786,9 +777,8 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
                     df2_map_[name] = t;
                 }
             }
-            const int dfd = ::open(basalt_path.c_str(), O_RDONLY);
+            const int dfd = basalt::platform::open_unbuffered(basalt_path);
             if (dfd >= 0) {
-                ::fcntl(dfd, F_NOCACHE, 1);
                 buf_df2_ = dev_->alloc(r_df2.bytes);
                 std::string derr;
                 if (pread_all(dfd, buf_df2_.host_ptr(), r_df2.bytes, r_df2.offset, derr)) {
@@ -1825,32 +1815,20 @@ uint64_t fnv1a_64(const void* data, size_t n, uint64_t h = 14695981039346656037u
     return h;
 }
 
+// The disk cache writes through platform::pwrite_all so the raw call sits behind the platform layer.
 bool write_all_fd(int fd, const void* buf, size_t n) {
-    const auto* p = static_cast<const uint8_t*>(buf);
-    while (n > 0) {
-        const ssize_t w = ::write(fd, p, n);
-        if (w <= 0) return false;
-        p += size_t(w);
-        n -= size_t(w);
-    }
-    return true;
+    return basalt::platform::pwrite_all(fd, buf, n, 0);
 }
 
+// The disk cache reads through platform::pread_all, which restarts a read a signal interrupted.
 bool read_all_fd(int fd, void* buf, size_t n) {
-    auto* p = static_cast<uint8_t*>(buf);
-    while (n > 0) {
-        const ssize_t r = ::read(fd, p, n);
-        if (r <= 0) return false;
-        p += size_t(r);
-        n -= size_t(r);
-    }
-    return true;
+    return basalt::platform::pread_all(fd, buf, n, 0);
 }
 }  // namespace
 
 void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, uint32_t n_tokens) {
     if (prefix_cache_dir_.empty() || n_tokens < 256u || n_tokens > tokens.size()) return;
-    ::mkdir(prefix_cache_dir_.c_str(), 0755);
+    basalt::platform::make_dirs(prefix_cache_dir_);
 
     const uint64_t mid_hash = fnv1a_64(model_id_.data(), model_id_.size());
     const uint64_t tok_hash = fnv1a_64(tokens.data(), size_t(n_tokens) * sizeof(int32_t));
@@ -1884,12 +1862,12 @@ void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, u
     // Only skip writing if an existing file is already structurally valid for this exact model & token prefix.
     // Any corrupt, truncated, or stale entry is atomically overwritten below!
     {
-        const int efd = ::open(final_path.c_str(), O_RDONLY);
+        const int efd = basalt::platform::open_fd_utf8(final_path);
         if (efd >= 0) {
             DiskHdr ehdr{};
-            struct stat est{};
+            uint64_t est_size = 0;
             const bool valid_existing =
-                (::fstat(efd, &est) == 0 && est.st_size >= 0 && size_t(est.st_size) == expected_size) &&
+                basalt::platform::file_size(final_path, est_size) && est_size == expected_size &&
                 read_all_fd(efd, &ehdr, sizeof(ehdr)) &&
                 ehdr.magic == kDiskCacheMagic &&
                 ehdr.version == kDiskCacheVersion &&
@@ -1900,12 +1878,12 @@ void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, u
                 ehdr.n_head_kv == cfg_.n_head_kv &&
                 ehdr.idx_block == cfg_.idx_block &&
                 ehdr.pooled_rows == pooled_rows;
-            ::close(efd);
+            basalt::platform::close_fd(efd);
             if (valid_existing) return;
         }
     }
 
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = basalt::platform::open_write_utf8(tmp_path);
     if (fd < 0) return;
 
     DiskHdr hdr{
@@ -1931,19 +1909,17 @@ void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, u
         if (ok) ok = write_all_fd(fd, qsa_k_fp4_[i].host_ptr(), kv_bytes);
         if (ok) ok = write_all_fd(fd, qsa_v_fp4_[i].host_ptr(), kv_bytes);
     }
-    ::close(fd);
+    basalt::platform::close_fd(fd);
     if (ok) {
-        ::rename(tmp_path.c_str(), final_path.c_str());
+        basalt::platform::rename_replace(tmp_path, final_path);
         std::fprintf(stderr, "[Sinter] Saved disk prefix cache (%u tok) -> %s\n", n_tokens, final_path.c_str());
     } else {
-        ::unlink(tmp_path.c_str());
+        basalt::platform::remove_file(tmp_path);
     }
 }
 
 uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_t>& tokens) {
     if (prefix_cache_dir_.empty() || tokens.size() < 257u) return 0;
-    DIR* dir = ::opendir(prefix_cache_dir_.c_str());
-    if (!dir) return 0;
 
     const uint64_t mid_hash = fnv1a_64(model_id_.data(), model_id_.size());
     struct DiskHdr {
@@ -1958,7 +1934,8 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
         uint32_t pooled_rows;
     };
 
-    auto validate_disk_hdr = [&](int fd, const DiskHdr& hdr, size_t& out_kv_bytes, size_t& out_pooled_bytes) -> bool {
+    auto validate_disk_hdr = [&](int fd, const std::string& path, const DiskHdr& hdr,
+                                 size_t& out_kv_bytes, size_t& out_pooled_bytes) -> bool {
         if (hdr.magic != kDiskCacheMagic || hdr.version != kDiskCacheVersion ||
             hdr.model_hash != mid_hash ||
             hdr.n_gdn != gdn_state_.size() ||
@@ -1987,8 +1964,8 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
         for (size_t i = 0; i < qsa_k_fp4_.size(); ++i) {
             expected_size += qsa_idx_tail_[i].bytes() + qsa_idx_dead_[i].bytes() + pooled_bytes + 2u * kv_bytes;
         }
-        struct stat st{};
-        if (::fstat(fd, &st) != 0 || st.st_size < 0 || size_t(st.st_size) != expected_size) {
+        uint64_t fsize = 0;
+        if (!basalt::platform::file_size(path, fsize) || fsize != expected_size) {
             return false;
         }
         out_kv_bytes = kv_bytes;
@@ -1998,34 +1975,36 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
 
     std::string best_path;
     uint32_t best_n = 0;
-    while (dirent* de = ::readdir(dir)) {
-        const std::string name(de->d_name);
-        if (name.size() < 16 || name.compare(name.size() - 12, 12, ".sintercache") != 0) continue;
-        const std::string full = prefix_cache_dir_ + "/" + name;
-        const int fd = ::open(full.c_str(), O_RDONLY);
-        if (fd < 0) continue;
-        DiskHdr hdr{};
-        size_t kv_b = 0, pooled_b = 0;
-        if (read_all_fd(fd, &hdr, sizeof(hdr)) &&
-            hdr.n_tokens > best_n &&
-            validate_disk_hdr(fd, hdr, kv_b, pooled_b)) {
-            std::vector<int32_t> file_toks(hdr.n_tokens);
-            if (read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
-                std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0) {
-                best_n = hdr.n_tokens;
-                best_path = full;
+    std::vector<basalt::platform::DirFile> entries;
+    if (basalt::platform::list_files(prefix_cache_dir_, entries)) {
+        for (const auto& entry : entries) {
+            const std::string& name = entry.name;
+            if (name.size() < 16 || name.compare(name.size() - 12, 12, ".sintercache") != 0) continue;
+            const std::string full = prefix_cache_dir_ + "/" + name;
+            const int fd = basalt::platform::open_fd_utf8(full);
+            if (fd < 0) continue;
+            DiskHdr hdr{};
+            size_t kv_b = 0, pooled_b = 0;
+            if (read_all_fd(fd, &hdr, sizeof(hdr)) &&
+                hdr.n_tokens > best_n &&
+                validate_disk_hdr(fd, full, hdr, kv_b, pooled_b)) {
+                std::vector<int32_t> file_toks(hdr.n_tokens);
+                if (read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
+                    std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0) {
+                    best_n = hdr.n_tokens;
+                    best_path = full;
+                }
             }
+            basalt::platform::close_fd(fd);
         }
-        ::close(fd);
     }
-    ::closedir(dir);
     if (best_n == 0 || best_path.empty()) return 0;
 
-    const int fd = ::open(best_path.c_str(), O_RDONLY);
+    const int fd = basalt::platform::open_fd_utf8(best_path);
     if (fd < 0) return 0;
     DiskHdr hdr{};
     size_t kv_bytes = 0, pooled_bytes = 0;
-    bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) && validate_disk_hdr(fd, hdr, kv_bytes, pooled_bytes);
+    bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) && validate_disk_hdr(fd, best_path, hdr, kv_bytes, pooled_bytes);
     std::vector<int32_t> file_toks(ok ? hdr.n_tokens : 0u);
     if (ok) ok = read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
                  std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0;
@@ -2044,7 +2023,7 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
         if (ok) ok = read_all_fd(fd, qsa_k_fp4_[i].host_ptr(), kv_bytes);
         if (ok) ok = read_all_fd(fd, qsa_v_fp4_[i].host_ptr(), kv_bytes);
     }
-    ::close(fd);
+    basalt::platform::close_fd(fd);
     if (!ok) {
         reset_state();
         return 0;
