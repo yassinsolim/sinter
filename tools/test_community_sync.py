@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -164,6 +165,17 @@ class Main(unittest.TestCase):
         with mock.patch.dict(os.environ, ENV, clear=True), mock.patch("builtins.print"), \
                 mock.patch.object(cs, "R2", side_effect=AssertionError("called")):
             self.assertEqual(cs.main(["x", str(ROOT / "docs" / "nonexistent")]), 1)
+
+    def test_a_file_that_cannot_be_read_as_a_row_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "preset.json").write_bytes(cb.canonical_preset(PRESET).encode())
+            runs = Path(d, "runs", "m")
+            runs.mkdir(parents=True)
+            (runs / "0123456789aa.json").write_bytes(b'{"model": "\xff"}\n')
+            (runs / "0123456789ab.json").write_bytes(b'{"model": ["m"], "submitter": "a"}\n')
+            problems, _ = cb.check_dir(d)
+        for name in ("0123456789aa.json", "0123456789ab.json"):
+            self.assertTrue(any(name in p for p in problems), problems)
 
     def test_the_secret_never_reaches_the_output(self):
         err = urllib.error.HTTPError("https://x", 403, "x", {"Authorization": SECRET}, io.BytesIO(b"<Error><Code>AccessDenied</Code></Error>"))

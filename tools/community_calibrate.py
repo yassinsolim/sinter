@@ -23,10 +23,10 @@ STATUS_MAP = {"ADDED": "added", "MODIFIED": "modified", "DELETED": "removed"}
 
 
 def gh(*args):
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+    p = subprocess.run(["gh", *args], capture_output=True, timeout=120)
     if p.returncode:
-        raise RuntimeError(p.stderr.strip()[:200])
-    return p.stdout
+        raise RuntimeError(p.stderr.decode("utf-8", "replace").strip()[:200])
+    return p.stdout.decode("utf-8")
 
 
 def file_at(path, sha):

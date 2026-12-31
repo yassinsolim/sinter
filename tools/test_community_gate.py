@@ -5,13 +5,16 @@
 import copy
 import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_benchmarks as cb  # noqa: E402
 import community_apply as apply_  # noqa: E402
+import community_calibrate as cal  # noqa: E402
 import community_gate as gate  # noqa: E402
 import llm_review as llm  # noqa: E402
 
@@ -284,6 +287,29 @@ class Gate(unittest.TestCase):
             Path(d, "changed.json").write_text(json.dumps([[path_of(r), "added"]]))
             gate.main(["x", str(base), str(head), "newuser", str(Path(d, "changed.json")), str(Path(d, "out.json"))])
             self.assertEqual(json.loads(Path(d, "out.json").read_text())["status"], "fail")   # git_known_commit: no origin/main here, fails closed
+
+    def test_main_judges_the_line_endings_as_written(self):
+        import tempfile
+        r = good_row()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(gate, "git_known_commit", return_value=lambda sha: True):
+            base, head = Path(d, "base"), Path(d, "head")
+            for p, t in BASE.items():
+                Path(base, p).parent.mkdir(parents=True, exist_ok=True)
+                Path(base, p).write_bytes(t.encode())
+            run_file = Path(head, path_of(r))
+            run_file.parent.mkdir(parents=True)
+            Path(d, "changed.json").write_text(json.dumps([[path_of(r), "added"]]))
+            for ending, status in (("\n", "pass"), ("\r\n", "fail")):
+                with self.subTest(ending=ending):
+                    run_file.write_bytes(cb.canonical_row(r).replace("\n", ending).encode())
+                    gate.main(["x", str(base), str(head), "newuser", str(Path(d, "changed.json")), str(Path(d, "out.json"))])
+                    self.assertEqual(json.loads(Path(d, "out.json").read_text())["status"], status)
+
+    def test_calibrate_reads_a_run_file_as_it_is(self):
+        text, real = '{"notes": "é"}\r\n', subprocess.run
+        child = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({text.encode()!r})"]
+        with mock.patch.object(cal.subprocess, "run", side_effect=lambda argv, **kw: real(child, **kw)):
+            self.assertEqual(cal.gh("api"), text)
 
 
 class Decide(unittest.TestCase):

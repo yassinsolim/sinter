@@ -293,7 +293,11 @@ def check_dir(root, fix=False):
     problems += stray
     rewritten = 0
     for rel, full in found:
-        text = read_text(full)
+        try:
+            text = read_text(full)
+        except UnicodeDecodeError as e:
+            problems.append(f"{rel}: not UTF-8: {e}")
+            continue
         if fix:
             try:
                 parsed = loads_strict(text)
@@ -324,7 +328,7 @@ def check_dir(root, fix=False):
     # a field existed still collides with the same setup that has it). Only rows of one submitter and model can match.
     buckets = {}
     for rel, row in rows:
-        if isinstance(row.get("submitter"), str):
+        if isinstance(row.get("submitter"), str) and isinstance(row.get("model"), str):
             buckets.setdefault((row.get("model"), lower_ascii(row["submitter"])), []).append((rel, row))
     for group in buckets.values():
         for i, (rel, row) in enumerate(group):

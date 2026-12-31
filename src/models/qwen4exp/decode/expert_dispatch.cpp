@@ -161,7 +161,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         struct Fetch { int64_t i0; int part; };
         Fetch pcie_q[64];
-        // ---- the bus's share (core::ExpertTier::bus_by_rows): the experts with the most rows go over the bus, the pool keeps the thin ones
+        // ---- the bus's share (core::policy::bus_by_rows): the experts with the most rows go over the bus, the pool keeps the thin ones
         uint8_t to_bus[kMaxWindowEntries] = {};
         if (pcie_ok) {
             int mq[kMaxWindowEntries], mrows[kMaxWindowEntries], nm = 0;
@@ -181,8 +181,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
             uint8_t sel[kMaxWindowEntries];
-            ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
-                                    (int) std::min<int64_t>(P.staging_cap, 64), sel);
+            core::policy::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
+                                      (int) std::min<int64_t>(P.staging_cap, 64), sel);
             for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
         }
         for (int q = 0; q < nd; ++q) {

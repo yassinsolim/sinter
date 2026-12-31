@@ -918,6 +918,23 @@ int main() {
     CHECK(file_lookup(true, true));
     CHECK(!file_lookup(true, false));
 
+    // the row-aware bus split: missed experts of {20, 1, 3} rows in groups of 8
+    {
+        const int rows[3] = {20, 1, 3};
+        const uint8_t all[3] = {1, 1, 1}, pinned[3] = {1, 0, 1};
+        uint8_t to_bus[3];
+        const auto takes = [&](int a, int b, int c) { return to_bus[0] == a && to_bus[1] == b && to_bus[2] == c; };
+        // everything over the bus: an expert of several groups leaves none of the others to the CPU
+        CHECK(bus_by_rows(rows, all, 3, 1.0, 1.0, true, 8, 64, to_bus) == 5 && takes(1, 1, 1));
+        // one that cannot be copied stays with the CPU
+        CHECK(bus_by_rows(rows, pinned, 3, 1.0, 1.0, true, 8, 64, to_bus) == 4 && takes(1, 0, 1));
+        // the staging bounds the groups: an expert that does not fit is passed over for the thinner ones
+        CHECK(bus_by_rows(rows, all, 3, 1.0, 1.0, true, 8, 2, to_bus) == 2 && takes(0, 1, 1));
+        CHECK(bus_by_rows(rows, all, 3, 1.0, 1.0, true, 8, 0, to_bus) == 0 && takes(0, 0, 0));
+        // a measured share: the experts of the most rows until the groups reach it
+        CHECK(bus_by_rows(rows, all, 3, 1.0, 1.0, false, 8, 64, to_bus) == 3 && takes(1, 0, 0));
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

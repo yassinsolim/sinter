@@ -114,6 +114,7 @@ class ToolMarkupHold:
         self.sent: list[str] = []
         self.prev = ""                     # the last characters sent (a line start at the reply's start)
         self.fences = 0                    # ``` marks sent so far
+        self.ticks = ""                    # the backticks at the end of the sent text that may begin the next mark
         self.calls = False                 # a tool call came out: the reply does not end in dead markup
 
     @property
@@ -140,7 +141,9 @@ class ToolMarkupHold:
         if ev.text:
             self.sent.append(ev.text)
             self.prev = (self.prev + ev.text)[-16:]
-            self.fences += ev.text.count("```")
+            *marks, rest = (self.ticks + ev.text).split("```")
+            self.fences += len(marks)
+            self.ticks = rest[len(rest.rstrip("`")):]
         return ev
 
     def _opener(self, text: str) -> int:
@@ -150,7 +153,8 @@ class ToolMarkupHold:
         for m in _OPENER.finditer(text):
             at = m.start()
             seen = self.prev + text[:at] if at else self.prev
-            if _line_start(seen, len(seen)) and (self.fences + text.count("```", 0, at)) % 2 == 0:
+            before = self.ticks + text[:at]
+            if _line_start(seen, len(seen)) and (self.fences + before.count("```")) % 2 == 0:
                 return at
         return -1
 

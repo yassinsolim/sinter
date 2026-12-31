@@ -423,9 +423,10 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         std::vector<DecodeRequest> reqs;
         std::vector<ModelSession*> peers;
         int sum = 0;
-        for (int i = 1; i < n; ++i) {
-            const int rows = std::min(1 + (round + i) % 3, cap - sum - (n - 1 - i));
-            if (rows < 1) break;
+        for (int i = 1; i < n; ++i) {   // a row for every session while the call has one: sessions past its rows sit out
+            const int left = cap - sum;
+            if (left < 1) break;
+            const int rows = std::min(1 + (round + i) % 3, std::max(1, left - (n - 1 - i)));
             sum += rows;
             const std::vector<int32_t>& s = seq[(size_t) i];
             Win w;
@@ -469,7 +470,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     const bool ok = same(alone, mixed);
     if (!ok) ++out.differ;
     out.report += "mixed: a prompt of " + std::to_string(lp.size()) + " tokens read beside " + std::to_string(beside_rounds) +
-                  " rounds of " + std::to_string(n - 1) + " sessions; its first window " + (ok ? "identical" : "DIFFERS") +
+                  " rounds of " + std::to_string(std::min(n - 1, cap)) + " sessions; its first window " + (ok ? "identical" : "DIFFERS") +
                   " to the read alone\n";
     if (beside_rounds == 0) return {Status::Error, "the mixed-step check ran no round beside the prompt read"};
     return {};
