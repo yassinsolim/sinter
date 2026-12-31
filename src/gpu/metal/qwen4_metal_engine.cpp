@@ -1,6 +1,7 @@
 // src/gpu/metal/qwen4_metal_engine.cpp
 // End-to-end Apple Silicon Metal 4 inference engine for Qwen4-35B-A3B (.basalt STQ-PAIR1 pack).
 #include "qwen4_metal_engine.hpp"
+#include "basalt/log.hpp"
 #include "basalt/program/qwen_forms.hpp"
 
 #include <algorithm>
@@ -545,8 +546,8 @@ bool Qwen4MetalEngine::load(const std::string& basalt_path,
         if (!ple_reader_.open(ple_override_path_, 0, n_rows, /*max_inflight=*/32, /*cache_rows=*/0, err, ple_row_bytes_)) {
             return false;
         }
-        std::fprintf(stderr, "[Sinter] Using external %s PLE table (%llu rows, %u B/row, 0 RAM): %s\n",
-                     ple_override_dtype_.c_str(), (unsigned long long)n_rows, ple_row_bytes_, ple_override_path_.c_str());
+        basalt::log::info("basalt metal", "using external %s PLE table (%llu rows, %u B/row, 0 RAM): %s",
+                          ple_override_dtype_.c_str(), (unsigned long long)n_rows, ple_row_bytes_, ple_override_path_.c_str());
     } else if (const auto* ple_t = ts->get("per_layer_token_embd.weight")) {
         ple_format_ = 0u;
         ple_row_bytes_ = (cfg_.ple_dim / 32u) * 18u;  // 72 bytes for hd=128
@@ -1912,7 +1913,7 @@ void Qwen4MetalEngine::save_prefix_to_disk(const std::vector<int32_t>& tokens, u
     basalt::platform::close_fd(fd);
     if (ok) {
         basalt::platform::rename_replace(tmp_path, final_path);
-        std::fprintf(stderr, "[Sinter] Saved disk prefix cache (%u tok) -> %s\n", n_tokens, final_path.c_str());
+        basalt::log::info("basalt metal", "saved disk prefix cache (%u tok) -> %s", n_tokens, final_path.c_str());
     } else {
         basalt::platform::remove_file(tmp_path);
     }
@@ -1934,7 +1935,7 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
         uint32_t pooled_rows;
     };
 
-    auto validate_disk_hdr = [&](int fd, const std::string& path, const DiskHdr& hdr,
+    auto validate_disk_hdr = [&](int, const std::string& path, const DiskHdr& hdr,
                                  size_t& out_kv_bytes, size_t& out_pooled_bytes) -> bool {
         if (hdr.magic != kDiskCacheMagic || hdr.version != kDiskCacheVersion ||
             hdr.model_hash != mid_hash ||
@@ -1987,7 +1988,7 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
             size_t kv_b = 0, pooled_b = 0;
             if (read_all_fd(fd, &hdr, sizeof(hdr)) &&
                 hdr.n_tokens > best_n &&
-                validate_disk_hdr(fd, full, hdr, kv_b, pooled_b)) {
+                validate_disk_hdr(0, full, hdr, kv_b, pooled_b)) {
                 std::vector<int32_t> file_toks(hdr.n_tokens);
                 if (read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
                     std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0) {
@@ -2004,7 +2005,7 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
     if (fd < 0) return 0;
     DiskHdr hdr{};
     size_t kv_bytes = 0, pooled_bytes = 0;
-    bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) && validate_disk_hdr(fd, best_path, hdr, kv_bytes, pooled_bytes);
+    bool ok = read_all_fd(fd, &hdr, sizeof(hdr)) && validate_disk_hdr(0, best_path, hdr, kv_bytes, pooled_bytes);
     std::vector<int32_t> file_toks(ok ? hdr.n_tokens : 0u);
     if (ok) ok = read_all_fd(fd, file_toks.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) &&
                  std::memcmp(file_toks.data(), tokens.data(), size_t(hdr.n_tokens) * sizeof(int32_t)) == 0;
@@ -2031,7 +2032,7 @@ uint32_t Qwen4MetalEngine::try_restore_prefix_from_disk(const std::vector<int32_
     clear_prefix_cache();
     cached_tokens_ = std::move(file_toks);
     save_prefix_checkpoint(hdr.n_tokens);
-    std::fprintf(stderr, "[Sinter] Restored disk prefix cache (%u tok) from %s\n", hdr.n_tokens, best_path.c_str());
+    basalt::log::info("basalt metal", "restored disk prefix cache (%u tok) from %s", hdr.n_tokens, best_path.c_str());
     return hdr.n_tokens;
 }
 
