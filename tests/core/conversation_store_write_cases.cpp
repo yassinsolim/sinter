@@ -260,6 +260,25 @@ void index_before_name(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// An allocation that fails on the writer's thread costs that conversation's copy and nothing else: a flush returns, and
+// the next write is done.
+void queued_write_without_memory(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    fail_new_of = (16 + x.checkpoints.size() + x.kv.size() * 7) * sizeof(conversation_store_format::Src);   // its sections
+    CHECK(st.put(SavedConversation(x), 1ull << 30));
+    st.flush();
+    CHECK(fail_new_of == 0 && st.stats().written == 0 && st.stats().dropped == 1 && st.stats().files == 0);
+    fail_new_of = 0;
+    CHECK(st.put(SavedConversation(x), 1ull << 30));
+    st.flush();
+    CHECK(st.stats().written == 1 && st.holds(x.live.ids, x.live.imgs, x.cvec));
+    remove_dir(dir);
+}
+
 // A match names its entry: once the index has changed under it, a load reads that entry where it is now, and refuses
 // once it has left the index, never reading the conversation that took its place.
 void stale_match(const std::string& dir, uint64_t id) {

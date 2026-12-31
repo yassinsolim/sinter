@@ -127,29 +127,21 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
     }
 
     if (!optional_props.empty()) {
+        const auto comma_ref = [](const OptProp& p) { return "( \",\" space " + p.kv_rule + " )"; };
+        // rest[i]: the rule for the properties after i, each with its comma
+        std::vector<std::string> rest(optional_props.size());
+        for (size_t i = optional_props.size() - 1; i-- > 0;) {
+            const OptProp& next = optional_props[i + 1];
+            rest[i] = " " + add_rule(name + (name.empty() ? "" : "-") + optional_props[i].name + "-rest",
+                                     comma_ref(next) + (next.is_additional ? "*" : "?") + rest[i + 1]);
+        }
+
         rule += " (";
         if (!required_kv_rules.empty()) rule += " \",\" space ( ";
-
-        std::function<std::string(size_t, bool)> get_recursive_refs = [&](size_t idx, bool first_is_optional) {
-            std::string res;
-            if (idx >= optional_props.size()) return res;
-            const OptProp& p = optional_props[idx];
-            std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
-            if (first_is_optional) {
-                res = comma_ref + (p.is_additional ? "*" : "?");
-            } else {
-                res = p.kv_rule + (p.is_additional ? " " + comma_ref + "*" : "");
-            }
-            if (idx + 1 < optional_props.size()) {
-                res += " " + add_rule(name + (name.empty() ? "" : "-") + p.name + "-rest",
-                                      get_recursive_refs(idx + 1, true));
-            }
-            return res;
-        };
-
         for (size_t i = 0; i < optional_props.size(); i++) {
+            const OptProp& p = optional_props[i];
             if (i > 0) rule += " | ";
-            rule += get_recursive_refs(i, false);
+            rule += p.kv_rule + (p.is_additional ? " " + comma_ref(p) + "*" : "") + rest[i];
         }
         if (!required_kv_rules.empty()) rule += " )";
         rule += " )?";
@@ -209,6 +201,7 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
     std::vector<const SchemaNode*> other_branches;
 
     std::function<void(const SchemaNode&, bool)> add_component = [&](const SchemaNode& comp, bool is_required) {
+        const SchemaBudget::Level level(budget);
         if (!active.insert(&comp).second) {
             errors.push_back("Cyclic $ref in allOf");
             saw_cycle = true;
@@ -368,6 +361,7 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
 }
 
 std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::string& name) {
+    const SchemaBudget::Level level(budget);
     std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
     std::string sub_name = name + (name.empty() ? "" : "-");
 

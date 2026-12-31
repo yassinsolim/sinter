@@ -648,6 +648,14 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     return blocks * (uint64_t) bb;
 }
 
+// Whether `t` (a tensor of `g`) has a known byte count that lies inside its file.  The directory's offsets are not
+// checked at open: ask before reading through `tensor_data`.
+inline bool tensor_in_bounds(const GgufFile& g, const TensorInfo& t) {
+    const uint64_t bytes = tensor_payload_bytes(t);
+    const uint64_t payload = g.file_size() - g.data_start();
+    return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
+}
+
 // The shards of one model (basalt::gguf_split_paths), opened together; tensors are looked up across all of them.
 // Split-key validation is a property of the
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and the
@@ -689,12 +697,7 @@ public:
         return it->second.second;
     }
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
-    bool in_bounds(const TensorInfo& t, size_t s) const {
-        const GgufFile& g = *shards_[s];
-        const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t payload = g.file_size() - g.data_start();
-        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
-    }
+    bool in_bounds(const TensorInfo& t, size_t s) const { return tensor_in_bounds(*shards_[s], t); }
 
 private:
     void validate_split() const {

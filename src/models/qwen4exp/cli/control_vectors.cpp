@@ -41,6 +41,10 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
                     err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
                     return false;
                 }
+                if (!basalt::tensor_in_bounds(f, t)) {
+                    err = path + ": " + t.name + " runs past the end of the file (an incomplete download?)";
+                    return false;
+                }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
                 for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
                 have[(size_t) l] = true;

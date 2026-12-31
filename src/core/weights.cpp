@@ -263,7 +263,8 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
     uint8_t* dst_base = (uint8_t*) arena_base;
     LoadPlan own;
     LoadPlan& plan = into != nullptr ? *into : own;
-    int cur_file = -1;
+    bool have_file = false;
+    int cur_file = 0;
     int cur_plan_file = 0;
     uint64_t cur_base = 0, cur_size = 0;   // the current file's range: reads are relative to it
     table_.clear();
@@ -318,12 +319,13 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                            "form's shape). Rebuild the pack with tools/convert/convert.py, or use one that loads";
             return false;
         }
-        if (r.file != cur_file) {
-            cur_file = r.file;
+        if (!have_file || r.file != cur_file) {
             if (r.file < 0 || r.file > 3 || pack.files[r.file].empty()) {
                 err = r.name + ": the index names file " + std::to_string(r.file) + ", which this pack does not have";
-                    return false;
+                return false;
             }
+            have_file = true;
+            cur_file = r.file;
             cur_base = pack.files[r.file].offset;
             cur_size = pack.files[r.file].bytes;
             cur_plan_file = plan.file(pack.files[r.file].path);
@@ -360,23 +362,21 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
         } else {
             // Everything else is one run whose transform is the row's kind.  The two promoted types shrink
             // 4 B/elem to 2; the rest are already the engine form.
-            Conv c = Conv::Copy;
-            if (r.raw16) c = Conv::Copy;
-            else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
-            else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
-            uint64_t want_src = 0, want_dst = 0;
-            if (c != Conv::Copy &&
-                (!mul_u64(row_elems, 4, want_src) || !mul_u64(row_elems, 2, want_dst) ||
-                 r.src_bytes != want_src || r.dst_bytes != want_dst)) {
-                // A promoted type is 4 B/elem in and 2 B/elem out, and nothing else.  If those two numbers do
-                // not say so, the shape and the byte counts disagree and the element count this loop would
-                // use to walk the source is not the element count the pack wrote.
-                char buf[320];
+            const bool promoted = !r.raw16 && (r.kind == WeightKind::Bf16InF32 || r.kind == WeightKind::F16InF32);
+            const Conv c = !promoted ? Conv::Copy : r.kind == WeightKind::Bf16InF32 ? Conv::Bf16High : Conv::ToF16;
+            uint64_t want_src = r.dst_bytes, want_dst = r.dst_bytes;   // a verbatim row's element size is its type's
+            bool sized = true;
+            if (promoted || r.raw16 || r.kind == WeightKind::F32)
+                sized = mul_u64(row_elems, r.raw16 ? 2 : 4, want_src) && mul_u64(row_elems, r.kind == WeightKind::F32 ? 4 : 2, want_dst);
+            if (!sized || r.src_bytes != want_src || r.dst_bytes != want_dst) {
+                // The shape and the byte counts disagree: a copy of `src_bytes` would run past the tensor's own
+                // bytes in the arena, or leave some of them unwritten.
+                char buf[400];
                 std::snprintf(buf, sizeof buf,
-                              "%s: a promoted tensor of %llu elements is %llu B in and %llu B out, not %llu/%llu",
-                              r.name.c_str(), (unsigned long long) row_elems, (unsigned long long) r.src_bytes,
-                              (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
-                              (unsigned long long) want_dst);
+                              "%s: a tensor of %llu elements is %llu B in and %llu B out, not %llu/%llu",
+                              r.name.c_str(), (unsigned long long) row_elems, (unsigned long long) want_src,
+                              (unsigned long long) want_dst, (unsigned long long) r.src_bytes,
+                              (unsigned long long) r.dst_bytes);
                 err = buf;
                 bad = true;
             }

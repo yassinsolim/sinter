@@ -862,6 +862,8 @@ int run_grammar_schema_test() {
     test_schema_regressions();
     test_unordered_nested_objects();
     test_mixed_union_and_param_close_exclusion();
+    test_schema_limits();
+    test_tool_limits();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

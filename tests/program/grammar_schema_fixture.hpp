@@ -44,4 +44,6 @@ void test_shared_block_tool_form();
 void test_open_parameters();
 void test_unordered_nested_objects();
 void test_mixed_union_and_param_close_exclusion();
+void test_schema_limits();
+void test_tool_limits();
 }  // namespace grammar_schema_test

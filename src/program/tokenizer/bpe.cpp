@@ -292,10 +292,12 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                 if (!sc.integer(t)) { err = "token_type.json: bad entry"; return false; }
                 types.push_back((int8_t) t);
             } while (sc.eat(','));
+            if (!sc.eat(']')) { err = "token_type.json: the array does not end"; return false; }
         }
     }
 
     // vocab.json: key text -> id; unspell straight into raw_[id] in one pass
+    constexpr int64_t kMaxVocabIds = 1 << 24;   // the tables below are sized by the largest id
     const ByteAlphabet& alpha = byte_alphabet();
     std::vector<uint8_t> have;   // 1: an entry outside the byte alphabet, 2: a pure one
     if (!types.empty()) {
@@ -314,7 +316,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat('}')) {
             do {
                 int64_t id = 0;
-                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id)) {
+                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id) || id >= kMaxVocabIds) {
                     raw_.clear();
                     special_.clear();
                     err = "vocab.json: bad entry";

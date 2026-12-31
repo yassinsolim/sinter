@@ -263,10 +263,13 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     // the files of the read: the conversation's, then each block and state file it needs
     std::vector<Opened> opened;
     opened.reserve(3 + blocks.size());   // no reallocation: parts point into the tables
+    bool stopped = false;   // the read ended with the files as good as they were (Read::kStopped): they stay
     auto fail = [&](const std::string& why, size_t bad) {
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + why;
-        drop_read(name, entry_id, bad > 0 && bad < opened.size() ? opened[bad].name : "", error);
+        const std::string part = bad > 0 && bad < opened.size() ? opened[bad].name : "";
+        if (!stopped) drop_read(name, entry_id, part, error);
+        else if (!part.empty()) error += " (" + part + ")";
         return false;
     };
     auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key) -> bool {
@@ -276,9 +279,10 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         f.rf = std::make_unique<ReadFd>(path);
         uint64_t file_bytes = 0;
         std::string why;
-        const bool ok = f.rf->fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
-                        read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
-                        f.h.file_kind == kind && f.h.key == key;
+        const Read end = basalt::platform::file_size(path, file_bytes)
+                             ? read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) : Read::kFault;
+        const bool ok = end == Read::kDone && f.h.identity == identity_ && f.h.file_kind == kind && f.h.key == key;
+        stopped = end == Read::kStopped;
         opened.push_back(std::move(f));
         if (!ok) error = why.empty() ? "a file of the read does not check out" : why;
         return ok;
@@ -500,11 +504,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
     const Read end = read_parts(sources, parts, read, error, bad, read_bufs_);
-    if (end == Read::kStopped) {   // no read buffer: the files are as good as they were and stay
-        for (auto& f : opened) f.rf->close();
-        error = "conversation store: " + name + ": " + error;
-        return false;
-    }
+    stopped = end == Read::kStopped;
     if (end != Read::kDone) return fail(error, bad);
     auto source_of = [&](int j) {
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]

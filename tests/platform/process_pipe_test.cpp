@@ -52,6 +52,7 @@ std::string read_line(int fd) {
 int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--exec") == 0)
         return basalt::platform::exec_replacing(std::vector<std::string>(argv + 2, argv + argc));
+    if (argc > 1 && std::strcmp(argv[1], "--crash-status") == 0) std::exit((int) 0xC0000005u);
     if (argc > 1 && std::strcmp(argv[1], "--echo") == 0) return child_echo();
     if (argc > 1 && std::strcmp(argv[1], "--both") == 0) {
         std::fputs("to stdout\n", stdout);
@@ -174,6 +175,11 @@ int main(int argc, char** argv) {
         check(!spawn_piped({self, "--echo"}, temp_dir() + "/basalt_no_such_dir_xyz/err.log", bad_log, bad_err) && !bad_err.empty(),
               "unopenable stderr_path fails spawn_piped cleanly");
     }
+
+    // a status above INT_MAX, as a crash on Windows has, is a status and not a start that failed
+    const int crash_status = spawn_and_wait({self, "--crash-status"});
+    check(crash_status != 1 && spawn_and_wait({self, "--exec", self, "--crash-status"}) == crash_status,
+          "exec_replacing ends with a crash's status");
 
     const auto both = capture_output({self, "--both"}, true);
     check(both && both->find("to stdout") != std::string::npos && both->find("to stderr") != std::string::npos,

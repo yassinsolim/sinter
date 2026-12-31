@@ -303,6 +303,28 @@ std::vector<Section> table_of(const Srcs& srcs) {
     return t;
 }
 
+namespace {
+// work(0) here and work(1) .. work(n - 1) on threads of their own; on fewer when a thread cannot be started, so `work`
+// takes its items from a shared counter.
+template <class Work>
+void on_threads(size_t n, const Work& work) {
+    struct Pool {
+        std::vector<std::thread> threads;
+        ~Pool() {
+            for (std::thread& t : threads)
+                if (t.joinable()) t.join();
+        }
+    } pool;
+    try {
+        pool.threads.reserve(n - 1);
+        for (size_t t = 1; t < n; ++t) pool.threads.emplace_back([&work, t] { work(t); });
+    } catch (const std::system_error&) {
+    } catch (const std::bad_alloc&) {
+    }
+    work(0);
+}
+}  // namespace
+
 // the block hashes of `srcs` (numbered): read in place where the source is contiguous, else copied to `stage`; false
 // when a copy failed. Independent contiguous blocks above the parallel threshold are hashed across worker threads.
 bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) {
@@ -353,7 +375,7 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
     }
 
     std::atomic<size_t> next{0};
-    auto work = [&] {
+    auto work = [&](size_t) {
         for (;;) {
             const size_t i = next.fetch_add(1, std::memory_order_relaxed);
             if (i >= jobs.size()) break;
@@ -361,20 +383,7 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
             hashes[j.dst] = conversation_store_hash(j.p, j.n, j.seed);
         }
     };
-    struct Pool {
-        std::vector<std::thread> threads;
-        ~Pool() {
-            for (std::thread& t : threads)
-                if (t.joinable()) t.join();
-        }
-    } pool;
-    try {
-        pool.threads.reserve(n_threads - 1);
-        for (size_t t = 1; t < n_threads; ++t) pool.threads.emplace_back(work);
-    } catch (const std::system_error&) {
-    } catch (const std::bad_alloc&) {
-    }
-    work();
+    on_threads(n_threads, work);
     return true;
 }
 
@@ -462,16 +471,19 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     return file.whole;
 }
 
-// header, table and hashes of an open file; false when any check fails
-bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
+// header, table and hashes of a file: kFault when any check fails, kStopped when it could not be opened (`fd` < 0) or
+// there was no buffer to read it into
+Read read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
                 std::string& error) {
+    if (fd < 0) { error = "cannot be opened"; return Read::kStopped; }
     Aligned buf(kAlign);
-    if (!buf.p || !read_exact(fd, buf.data(), kAlign, 0)) { error = "unreadable header"; return false; }
+    if (!buf.p) { error = "no read buffer"; return Read::kStopped; }
+    if (!read_exact(fd, buf.data(), kAlign, 0)) { error = "unreadable header"; return Read::kFault; }
     std::memcpy(&h, buf.data(), sizeof h);
     Header z = h;
     z.header_hash = 0;
     if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kConversationFormat || h.header_bytes != kAlign ||
-        conversation_store_hash(&z, sizeof z, 7) != h.header_hash) { error = "not a conversation file"; return false; }
+        conversation_store_hash(&z, sizeof z, 7) != h.header_hash) { error = "not a conversation file"; return Read::kFault; }
     const bool conv = h.file_kind == kConversationFile;
     const uint64_t max_imgs = file_bytes / sizeof(ConversationImageKey);
     const uint64_t max_blocks = file_bytes / 8;
@@ -484,19 +496,20 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
         h.n_kv < 0 || (uint64_t) h.n_kv > h.n_sections ||
         h.n_blocks < 0 || (uint64_t) h.n_blocks > max_blocks || h.block_cells < 0) {
         error = "inconsistent header";
-        return false;
+        return Read::kFault;
     }
     uint64_t hash_end = 0;
     if (!add_u64(h.hash_offset, h.hash_count * 8, hash_end) || hash_end > file_bytes ||
         hash_end > std::numeric_limits<uint64_t>::max() - (kAlign - 1)) {
         error = "truncated file";
-        return false;
+        return Read::kFault;
     }
     const uint64_t meta_end = align_up(hash_end, kAlign);
-    if (meta_end > file_bytes) { error = "truncated file"; return false; }
+    if (meta_end > file_bytes) { error = "truncated file"; return Read::kFault; }
     const uint64_t span = meta_end - kAlign;
     Aligned meta(span);
-    if (!meta.p || !read_exact(fd, meta.data(), span, kAlign)) { error = "unreadable section table"; return false; }
+    if (!meta.p) { error = "no read buffer"; return Read::kStopped; }
+    if (!read_exact(fd, meta.data(), span, kAlign)) { error = "unreadable section table"; return Read::kFault; }
     table.resize(h.n_sections);
     std::memcpy(table.data(), meta.data(), h.table_bytes);
     hashes.resize(h.hash_count);
@@ -504,7 +517,7 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     if (conversation_store_hash(table.data(), h.table_bytes, 11) != h.table_hash ||
         conversation_store_hash(hashes.data(), h.hash_count * 8, 13) != h.hashes_hash) {
         error = "section table hash mismatch";
-        return false;
+        return Read::kFault;
     }
     uint64_t at = meta_end, next_hash = 0;
     for (const Section& s : table) {
@@ -512,14 +525,14 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
             s.offset + s.bytes > std::numeric_limits<uint64_t>::max() - (kAlign - 1) ||
             s.first_hash != next_hash || blocks_of(s.bytes) > h.hash_count - next_hash) {
             error = "inconsistent section table";
-            return false;
+            return Read::kFault;
         }
         next_hash += blocks_of(s.bytes);
         at = align_up(s.offset + s.bytes, kAlign);
-        if (at > file_bytes) { error = "truncated payload"; return false; }
+        if (at > file_bytes) { error = "truncated payload"; return Read::kFault; }
     }
-    if (next_hash != h.hash_count) { error = "inconsistent block hashes"; return false; }
-    return true;
+    if (next_hash != h.hash_count) { error = "inconsistent block hashes"; return Read::kFault; }
+    return Read::kDone;
 }
 
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
@@ -576,10 +589,7 @@ Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
             got += len;
         }
     };
-    std::vector<std::thread> pool;
-    for (int t = 1; t < n_threads; ++t) pool.emplace_back(work, t);
-    work(0);
-    for (auto& t : pool) t.join();
+    on_threads((size_t) n_threads, [&](size_t t) { work((int) t); });
     bytes_read += got;
     return !failed ? Read::kDone : fault ? Read::kFault : Read::kStopped;
 }

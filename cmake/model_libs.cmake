@@ -159,6 +159,13 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
 
+  # the --control-vector-scaled files: a complete one is summed, one shorter than its directory says is refused (host only)
+  add_executable(qwen4exp_control_vectors_test tests/models/qwen4exp/cli/control_vectors_test.cpp
+                 src/models/qwen4exp/cli/control_vectors.cpp)
+  target_include_directories(qwen4exp_control_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_control_vectors_test PRIVATE artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_control_vectors_test COMMAND qwen4exp_control_vectors_test)
+
   # which card holds each int8 projection (meta.dense_i8) and where in its block (host only)
   add_executable(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

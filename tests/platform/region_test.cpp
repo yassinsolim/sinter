@@ -1,11 +1,16 @@
 // tests/platform/region_test.cpp - platform::alloc_region and free_region. CPU only. Large pages are not assumed: the
 // region has to come back usable whichever backing it got, and the note has to say which.
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <thread>
 
 namespace {
 int failures = 0;
@@ -13,6 +18,61 @@ void check(bool ok, const std::string& what) {
     std::printf("region %-60s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
     failures |= !ok;
 }
+
+#if !defined(_WIN32)
+/// The shared arena file as its first engine leaves it: none yet, one whose creator ended before the header, one the file
+/// system has no room for, and two engines that start together.
+void shared_arena() {
+    using namespace basalt::platform;
+    namespace fs = std::filesystem;
+    const std::string file = temp_dir() + "/basalt_region_test_" + std::to_string(process_id()) + ".arena";
+    const uint64_t bytes = 1ull << 20, hash = 0x1234;
+    const auto open = [&](uint64_t n, uint64_t h, std::string& note) {
+        RegionBacking backing = RegionBacking::NormalPages;
+        void* base = nullptr;
+        uint64_t base_bytes = 0;
+        const void* p = alloc_region(n, backing, note, file, h, base, base_bytes);
+        free_region(base, base_bytes);
+        return p != nullptr;
+    };
+    std::string note;
+    check(open(bytes, hash, note), "a new shared arena is made: " + note);
+    check(open(bytes, hash, note), "it is attached to again: " + note);
+    check(!open(bytes, hash + 1, note), "another model's is refused: " + note);
+
+    fs::resize_file(file, 0);
+    fs::resize_file(file, bytes + 4096);   // sized, and the creator ended before the header
+    check(open(bytes, hash, note), "an arena without its header is taken over: " + note);
+    check(!open(bytes, hash + 1, note), "and has a header after that: " + note);
+
+    fs::remove(file);
+    const fs::space_info room = fs::space(temp_dir());
+    if (room.capacity > 0) {
+        check(!open(room.capacity + (1ull << 30), hash, note) && note.find("B free") != std::string::npos,
+              "an arena larger than its file system is refused: " + note);
+    }
+
+    int refused = 0;
+    for (int round = 0; round < 300; ++round) {
+        fs::remove(file);
+        std::atomic<int> waiting{2}, ok{0};
+        const auto start = [&] {
+            std::string why;
+            waiting.fetch_sub(1);
+            while (waiting.load() > 0) {}
+            ok += open(bytes, hash, why);
+        };
+        std::thread other(start);
+        start();
+        other.join();
+        refused += ok != 2;
+    }
+    check(refused == 0, "two first starts together both get the arena: " + std::to_string(refused) + " of 300 refused");
+    fs::remove(file);
+}
+#else
+void shared_arena() {}
+#endif
 }  // namespace
 
 int main() {
@@ -63,6 +123,7 @@ int main() {
     uint64_t n2 = 7;
     void* r = alloc_region(bytes, backing, note2, "region_test_no_such_dir/arena", 0, b2, n2);
     check(r == nullptr && b2 == nullptr && n2 == 0 && !note2.empty(), "a shared arena without a hash is refused");
+    shared_arena();
 
     uint64_t limit = 0;
     std::string why;

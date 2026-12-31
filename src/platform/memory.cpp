@@ -347,6 +347,7 @@ struct SharedArenaHeader {
     uint64_t reserved[4];
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
+constexpr SharedArenaHeader kNoSharedArenaHeader{};
 
 bool pwrite_all(int fd, const void* buf, size_t n, off_t off, int& err_out) {
     const uint8_t* p = (const uint8_t*) buf;
@@ -406,6 +407,8 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             note = "cannot open shared arena " + shared_file + ": " + std::strerror(errno);
             return nullptr;
         }
+        // one process at a time looks at the file and writes its header; a file system without locks leaves it unguarded
+        while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
         struct stat st{};
         if (fstat(fd, &st) != 0) {
             const int e = errno;
@@ -414,8 +417,23 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             return nullptr;
         }
 
-        const bool fresh = st.st_size == 0;
-        if (fresh) {
+        SharedArenaHeader hdr{};
+        // a file of the right size without a header is one whose creator ended before writing it
+        const bool sized = st.st_size > 0 && (uint64_t) st.st_size == file_bytes;
+        const bool unwritten = sized && pread_exact(fd, &hdr, sizeof hdr, 0) &&
+                               std::memcmp(&hdr, &kNoSharedArenaHeader, sizeof hdr) == 0;
+        if (st.st_size == 0 || unwritten) {
+            // the file is sparse until it is filled: without the room, a write into the mapping ends the process
+            struct statvfs fs{};
+            if (fstatvfs(fd, &fs) == 0 && fs.f_blocks > 0) {   // 0 blocks: a tmpfs without a limit
+                const uint64_t room = (uint64_t) fs.f_bavail * fs.f_frsize + (uint64_t) st.st_blocks * 512;
+                if (room < file_bytes) {
+                    close(fd);
+                    note = "shared arena " + shared_file + " needs " + std::to_string(file_bytes) + " B, its file system has " +
+                           std::to_string(room) + " B free";
+                    return nullptr;
+                }
+            }
             while (ftruncate(fd, (off_t) file_bytes) != 0) {
                 if (errno == EINTR) continue;
                 const int e = errno;
@@ -423,7 +441,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
                 note = "cannot size shared arena " + shared_file + ": " + std::strerror(e);
                 return nullptr;
             }
-            SharedArenaHeader hdr{};
+            hdr = {};
             std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
             hdr.version = 1;
             hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
@@ -444,9 +462,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
                        std::to_string((unsigned long long) file_bytes) + " B including its header";
                 return nullptr;
             }
-            SharedArenaHeader hdr{};
-            if (!pread_exact(fd, &hdr, sizeof hdr, 0) ||
-                std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
+            if (std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
                 hdr.version != 1 || hdr.header_bytes != kSharedArenaHeaderBytes || hdr.arena_bytes != bytes) {
                 close(fd);
                 note = "shared arena " + shared_file + " has an incompatible or missing header";
@@ -464,6 +480,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             }
         }
 
+        (void) flock(fd, LOCK_UN);   // the mapping keeps the open file, and with it the lock, past close()
         void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         const int e = errno;
         close(fd);

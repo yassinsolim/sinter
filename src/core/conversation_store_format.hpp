@@ -213,8 +213,9 @@ struct Part {
 // as good as they were (no read buffer, a destination that refused a piece).
 enum class Read { kDone, kFault, kStopped };
 
-// header, table and hashes of an open file; false when any check fails
-bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
+// header, table and hashes of a file: kFault when any check fails, kStopped when it could not be opened (`fd` < 0) or
+// there was no buffer to read it into
+Read read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& table, std::vector<uint64_t>& hashes,
                 std::string& error);
 
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first

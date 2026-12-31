@@ -17,6 +17,7 @@ using Type = JsonValue::Type;
 class Builder {
     const JsonValue& root_;
     SchemaDocument& doc_;
+    SchemaBudget& budget_;
     // the targets built here, moved into doc_ once the whole schema is built
     std::map<std::string, SchemaPtr> refs_;
     // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
@@ -299,7 +300,9 @@ class Builder {
         return node;
     }
 
-    SchemaPtr build_node(const JsonValue& schema, const std::string& path) {
+    // `as_type` stands in for the schema's own "type": one entry of a type list.
+    SchemaPtr build_node(const JsonValue& schema, const std::string& path, const JsonValue* as_type = nullptr) {
+        const SchemaBudget::Level level(budget_);
         // a boolean schema: `true` is the empty schema, `false` has no valid value
         if (schema.type == Type::Bool) {
             if (!schema.b) fail(path, "the schema false has no valid value");
@@ -312,7 +315,7 @@ class Builder {
             return build_alternatives(SchemaNode::AnyOf, *schema.get(key), path + "/" + key);
         }
 
-        const JsonValue* type = schema.get("type");
+        const JsonValue* type = as_type ? as_type : schema.get("type");
         if (type && type->type == Type::Array) {
             // {"type": ["a", "b"], ...} is {"anyOf": [{"type": "a", ...}, {"type": "b", ...}]}
             if (type->items.empty()) fail(path, "type must not be empty");
@@ -321,9 +324,7 @@ class Builder {
             for (const auto& t : type->items) {
                 const std::string item_path = path + "/type/" + std::to_string(i++);
                 if (t.type != Type::String) fail(item_path, "type array elements must be strings");
-                JsonValue alt = schema;
-                alt.set("type", t);
-                node->children.push_back(build_node(alt, item_path));
+                node->children.push_back(build_node(schema, item_path, &t));
             }
             return node;
         }
@@ -381,7 +382,7 @@ class Builder {
     }
 
 public:
-    Builder(const JsonValue& root, SchemaDocument& doc) : root_(root), doc_(doc) {}
+    Builder(const JsonValue& root, SchemaDocument& doc, SchemaBudget& budget) : root_(root), doc_(doc), budget_(budget) {}
 
     SchemaPtr build(const JsonValue& node) {
         auto out = build_node(node, "#");
@@ -393,9 +394,10 @@ public:
 
 }  // namespace
 
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root) {
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root, SchemaBudget* budget) {
     SchemaDocument doc;
-    doc.root = Builder(root ? *root : schema, doc).build(schema);
+    SchemaBudget own;
+    doc.root = Builder(root ? *root : schema, doc, budget ? *budget : own).build(schema);
     return doc;
 }
 

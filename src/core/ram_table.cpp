@@ -85,6 +85,11 @@ std::string shared_key(const std::string& group, const std::string& path, uint64
     mix(&fsize, sizeof(fsize));
     mix(&offset, sizeof(offset));
     mix(&bytes, sizeof(bytes));
+    // a file replaced by one of the same size and layout is another table
+    std::error_code ec;
+    const auto written = std::filesystem::last_write_time(path, ec);
+    const int64_t stamp = ec ? 0 : (int64_t) written.time_since_epoch().count();
+    mix(&stamp, sizeof(stamp));
     char buf[32];
     std::snprintf(buf, sizeof(buf), "basalt_rt_%016llx", (unsigned long long) h);
     return buf;
@@ -215,6 +220,10 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
         }
 
         if (sh->region && sh->hdr != nullptr && !sh->region->is_owner()) {
+            // The region is visible before its owner has written the header: the state is the last field it sets.
+            const auto h0 = std::chrono::steady_clock::now();
+            while (sh->hdr->state.load(std::memory_order_acquire) == 0 && seconds_since(h0) < 5.0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const bool hdr_ok = (sh->hdr->magic == kSharedMagic && sh->hdr->version == kSharedVersion &&
                                  sh->hdr->file_size == fsize && sh->hdr->offset == offset && sh->hdr->bytes == bytes);
             if (hdr_ok && wait_for_ready(sh->hdr, part)) {

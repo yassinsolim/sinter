@@ -2,6 +2,8 @@
 // the store, K/V left in files, read buffers lost and the compressed and fp16 pooled rows.
 #include "conversation_store_fixture.hpp"
 
+#include "../platform/faults.hpp"
+
 using namespace basalt::core;
 
 namespace conversation_store_test {
@@ -260,6 +262,71 @@ void read_without_buffers(const std::string& dir, uint64_t id) {
     CHECK(ConversationStoreFixture::lose_read_buffers(st) > 0);
     check_kv_read(st, m);
     CHECK(st.stats().files == 1 && st.stats().dropped == 0);
+    remove_dir(dir);
+}
+
+// A read that no descriptor is left for, at its first file or at a later one, and a store opened on a file it may not
+// open fail with nothing taken out of the index or the directory, and succeed once the files can be opened.
+void files_that_cannot_be_opened(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[1], ids);
+    const size_t end = kShapes[1].checks.back();
+    const std::vector<int32_t> p = prompt_at(ids, end);
+    const auto files = [&] { return files_of(dir, 0).size() + files_of(dir, 'b').size() + files_of(dir, 's').size(); };
+    size_t written = 0;
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(st.write(source(x), err));
+        written = files();
+        CHECK(written > 3);
+        const auto m = st.best(p.data(), p.size(), {}, true);
+        CHECK(m.tokens == (int64_t) end);
+        for (int left = 0; left < 3; ++left) {
+            SavedConversation got;
+            bool limited = false, read = false;
+            {
+                const basalt::test::FewDescriptors few(left);
+                limited = few.active();
+                if (limited) read = st.load(m, got, err);
+            }
+            if (!limited) break;
+            CHECK(!read && err.find("cannot be opened") != std::string::npos);
+            CHECK(st.stats().files == 1 && st.stats().dropped == 0 && files() == written);
+        }
+        SavedConversation got;
+        CHECK(st.load(m, got, err) && got.kv.size() == x.kv.size());
+    }
+    if (const std::vector<std::string> entries = files_of(dir, 0); !entries.empty()) {
+        const basalt::test::UnreadableFile entry(dir + "/" + entries[0]);
+        if (entry.active()) {
+            Store st;
+            CHECK(!st.open(dir, id, 1ull << 30, err) && err.find("cannot be opened") != std::string::npos);
+            CHECK(files() == written);
+        }
+    }
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.best(p.data(), p.size(), {}, true).tokens == (int64_t) end && files() == written);
+    remove_dir(dir);
+}
+
+// A read whose threads cannot be started reads on the caller's.
+void read_without_threads(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.write(source(x), err));
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    SavedConversation got;
+    basalt::test::fail_threads = true;
+    const bool read = st.load(m, got, err);
+    basalt::test::fail_threads = false;
+    CHECK(read && same_state(got.live, x.live) && same_kv(got.kv, x.kv));
     remove_dir(dir);
 }
 

@@ -213,7 +213,9 @@ public:
     }
 
 private:
+    static constexpr int kMaxGroupDepth = 600;   // each level recurses
     const char* src_ = nullptr;
+    int group_depth_ = 0;
 
     std::string name_of(uint32_t id) const {
         for (const auto& kv : ids) if (kv.second == id) return kv.first;
@@ -452,10 +454,12 @@ private:
                 n_prev = 1;
                 rule.push_back({ElemType::RuleRef, ref});
             } else if (*pos == '(') {
+                if (++group_depth_ > kMaxGroupDepth) throw fail("too many nested groups", pos);
                 pos = space(pos + 1, true);
                 size_t before = ids.size();
                 uint32_t sub = fresh(rule_name);
                 pos = alternates(pos, rule_name, sub, true);
+                --group_depth_;
                 n_prev = (std::max<uint64_t>)(1, ids.size() - before);
                 last_start = rule.size();
                 rule.push_back({ElemType::RuleRef, sub});

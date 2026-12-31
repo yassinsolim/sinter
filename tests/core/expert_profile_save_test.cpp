@@ -75,6 +75,23 @@ int main() {
     check(!basalt::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    // a pair ranked twice (the count is right, another expert has no place), and a header that asks for more pairs than
+    // the file holds, which is refused before anything is sized by it
+    std::vector<Pair> twice = r;
+    twice[4] = twice[1];
+    check(basalt::core::write_expert_profile(path, L, E, twice, err) &&
+              !basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) &&
+              err.find("(layer 0, expert 2) is ranked more than once") != std::string::npos,
+          "a pair ranked twice is refused and named");
+    if (std::FILE* f = std::fopen(path.c_str(), "wb")) {
+        const uint32_t hdr[5] = {1u, (uint32_t) L, (uint32_t) E, 1u << 24, 1u << 24};
+        check(std::fwrite(hdr, sizeof hdr[0], 5, f) == 5, "the header alone is written");
+        std::fclose(f);
+    }
+    back = r0;
+    check(!basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0 &&
+              err.find("truncated") != std::string::npos,
+          "a ranked list longer than its file is refused before it is allocated");
 
     // periodic interval check (short --expert-profile-save-every) and in-flight residency overlay
     {

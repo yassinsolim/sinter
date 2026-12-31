@@ -92,8 +92,14 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             std::string why;
             ReadFd rf(path);
             std::vector<uint64_t> hashes;
-            bool ok = rf.fd >= 0 && read_index(rf.fd, f.bytes, e->head, e->table, hashes, why) &&
-                      e->head.identity == identity_ && e->head.file_kind == kConversationFile;
+            uint64_t size = 0;   // a file that went since the listing is not one that cannot be opened
+            const Read index = basalt::platform::file_size(path, size)
+                                   ? read_index(rf.fd, f.bytes, e->head, e->table, hashes, why) : Read::kFault;
+            if (index == Read::kStopped) {   // nothing is known against it: the files stay, for an open that can read them
+                error = "conversation store: cannot index " + dir + " (" + f.name + ": " + why + ")";
+                return false;
+            }
+            bool ok = index == Read::kDone && e->head.identity == identity_ && e->head.file_kind == kConversationFile;
             if (ok) {
                 const Section* ids = nullptr;
                 const Section* imgs = nullptr;
