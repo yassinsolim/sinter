@@ -17,8 +17,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = 1000
 
-SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".py", ".js", ".cjs", ".css", ".html",
-                    ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
+SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".metal", ".mm", ".inc", ".in", ".py", ".js", ".cjs",
+                    ".css", ".html", ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
 SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile"})
 DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
                   ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4"})                  # images, fonts, video

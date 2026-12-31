@@ -20,7 +20,7 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.engine.image_source import ImageRefused, ImageSources, load_image
+from serve.engine.image_source import ImageRefused, ImageSources, load_image, to_rgb
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -41,6 +41,7 @@ MAX_PART_BYTES = 64 << 20           # one XML part of an Office file, unpacked
 MAX_OFFICE_BYTES = 64 << 20         # all XML parts read from one Office file together, unpacked
 MAX_OFFICE_ENTRIES = 10000          # archive entries allowed in one Office zip file
 MAX_OFFICE_PARTS = 1000             # XML parts read from one Office file (guards repeated refs)
+MAX_COLUMNS = 16384                 # an Excel sheet's columns
 _TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml", "application/csv",
                "application/javascript", "application/x-sh")
 
@@ -197,6 +198,7 @@ def _data_url(value, kind: str) -> tuple[str, bytes]:
 def _b64(value, what: str) -> bytes:
     if not isinstance(value, str):
         raise ValueError(f"{what} must be a base64 string")
+    value = "".join(value.split())                          # line-wrapped base64 is common
     if len(value) > MAX_DOCUMENT_BYTES * 4 // 3 + 4:
         raise ValueError(f"{what}: a document is limited to {MAX_DOCUMENT_BYTES >> 20} MiB")
     try:
@@ -327,14 +329,15 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
 def _scan_of(page, min_pixels: int) -> str | None:
     """The largest embedded image of a page as a data: URL, or None when it has fewer than `min_pixels`."""
     try:
-        images = list(page.images)
-    except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
+        names = page.images.keys()
+    except Exception:  # noqa: BLE001  a damaged content stream
         return None
     best, size = None, 0
-    for img in images:
+    for name in names:
         try:
+            img = page.images[name]
             pil = img.image
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
             continue
         if pil is None:
             continue
@@ -349,7 +352,7 @@ def _scan_of(page, min_pixels: int) -> str | None:
     else:
         out = io.BytesIO()
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
-            pil = pil.convert("RGB")
+            pil = to_rgb(pil)
         pil.save(out, format="PNG")
         raw, media = out.getvalue(), "image/png"
     return f"data:{media};base64,{base64.b64encode(raw).decode()}"
@@ -361,6 +364,7 @@ _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 
 def _archive(data: bytes) -> zipfile.ZipFile:
@@ -378,7 +382,7 @@ def _office_kind(data: bytes) -> str | None:
     try:
         with _archive(data) as z:
             names = {i.filename for i in z.infolist()}
-    except (zipfile.BadZipFile, ValueError) as e:
+    except (zipfile.BadZipFile, NotImplementedError, ValueError) as e:      # NotImplementedError: a newer zip version
         if isinstance(e, ValueError) and "too many entries" in str(e):
             raise
         return None
@@ -400,7 +404,7 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
             if kind == "pptx":
                 slides = _targets(part, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/",
                                   f"{_PR}Relationship", "sldIdLst")
-                body = "\n\n".join(f"[slide {k}]\n" + _paragraphs(part(path), f"{_A}p", f"{_A}t")
+                body = "\n\n".join(f"[slide {k}]\n" + _slide(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
             sheets = _targets(part, "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/", f"{_PR}Relationship",
@@ -468,37 +472,52 @@ def _text_of_node(node, tag: str) -> str:
     return "".join(t.text or "" for t in node.iter(tag))
 
 
-def _paragraphs(root, p_tag: str, t_tag: str) -> str:
-    return "\n".join(line for line in (_text_of_node(p, t_tag) for p in root.iter(p_tag)) if line.strip())
+def _nearest(node, *tags):
+    """The closest descendants of `node` with one of `tags`, in order: not the ones inside another match, nor a
+    Fallback, the older form of what its Choice already holds."""
+    for child in node:
+        if child.tag in tags:
+            yield child
+        elif child.tag != f"{_MC}Fallback":
+            yield from _nearest(child, *tags)
+
+
+def _slide(root) -> str:
+    lines = ("".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+             for p in _nearest(root, f"{_A}p"))
+    return "\n".join(line for line in lines if line.strip())
 
 
 def _docx(root) -> str:
+    text, breaks, block = f"{_W}t", (f"{_W}br", f"{_W}cr"), f"{_W}p"
+
     def para(p) -> str:
         out = []
-        for node in p.iter():
-            if node.tag == f"{_W}t":
+        for node in _nearest(p, text, f"{_W}tab", *breaks, block):
+            if node.tag == text:
                 out.append(node.text or "")
-            elif node.tag == f"{_W}tab":
-                out.append("\t")
-            elif node.tag in (f"{_W}br", f"{_W}cr"):
-                out.append("\n")
+            elif node.tag == block:                      # a text box's paragraph
+                out.append("\n" + para(node))
+            else:
+                out.append("\n" if node.tag in breaks else "\t")
         return "".join(out)
 
-    body = root.find(f"{_W}body")
     lines = []
-    for block in (body if body is not None else []):
-        if block.tag == f"{_W}p":
-            lines.append(para(block))
-        elif block.tag == f"{_W}tbl":
-            for row in block.iter(f"{_W}tr"):
-                lines.append(" | ".join(" ".join(para(p) for p in cell.iter(f"{_W}p")).strip()
-                                        for cell in row.iter(f"{_W}tc")))
+    for node in _nearest(root, block, f"{_W}tbl"):
+        if node.tag == block:
+            lines.append(para(node))
+            continue
+        for row in _nearest(node, f"{_W}tr"):            # a table inside a cell is that cell's text
+            lines.append(" | ".join(" ".join(para(p) for p in _nearest(cell, block)).strip()
+                                    for cell in _nearest(row, f"{_W}tc")))
     return _clean("\n".join(lines))
 
 
 def _sheet(root, shared: list[str], room: list[int]) -> str:
-    """A sheet's rows as text. `room[0]` is the characters of cell text still allowed in the whole file: a cell that
-    names a shared string is as long as the string, so the size of the file does not bound it."""
+    """A sheet's rows as text, each value in its own column: a file may leave empty cells out, and a cell's reference
+    says where it belongs. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names
+    a shared string is as long as the string and a reference can be far to the right, so the size of the file does not
+    bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
         cells = []
@@ -512,13 +531,23 @@ def _sheet(root, shared: list[str], room: list[int]) -> str:
                 cell = "TRUE" if v.text == "1" else "FALSE"
             else:
                 cell = (v.text or "") if v is not None else ""
-            room[0] -= len(cell) + 3
+            left_out = max(0, _column(c.get("r")) - 1 - len(cells))
+            room[0] -= len(cell) + 3 * (left_out + 1)
             if room[0] < 0:
                 raise ValueError(f"the text of an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB")
-            cells.append(cell)
+            cells += [""] * left_out + [cell]
         if any(cells):
             rows.append(" | ".join(cells))
     return "\n".join(rows)
+
+
+def _column(ref: str | None) -> int:
+    """The column of a cell reference ("C2" is 3), 0 for a reference that names none."""
+    m = re.fullmatch(r"([A-Z]{1,3})\d+", ref or "")
+    column = 0
+    for letter in m.group(1) if m else "":
+        column = column * 26 + ord(letter) - ord("A") + 1
+    return column if column <= MAX_COLUMNS else 0
 
 
 # ------------------------------------------------------------------------------------------------ text

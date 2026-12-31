@@ -205,7 +205,10 @@ class RawRoutes:
         prompt = req.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError("prompt: a string")
-        max_new = int(req.get("max_length") or 0)
+        max_length = req.get("max_length") or 0
+        if not isinstance(max_length, (int, float, str)):
+            raise ValueError("max_length: a whole number")
+        max_new = int(max_length)
         sampling = self._sampling_from_raw(req, kobold=True)
         spec = self._request_grammar(req)
         if spec is not None:

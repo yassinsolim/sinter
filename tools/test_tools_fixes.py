@@ -489,8 +489,10 @@ class TestCMakeInvariants(unittest.TestCase):
                         cmake.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
         self.assertIn(".venv/Scripts/python.exe", cmake)
         self.assertIn('BASALT_BENCH_BUILD_TYPE="$<CONFIG>"', cmake)
-        # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label.
-        raw_add_tests = re.findall(r"^\s*add_test\((.*)\)$", cmake, re.M)
+        # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label. The Metal build returns
+        # before the labels exist, so its own tests are not among them.
+        labelled = cmake.split("\n  return()\nendif()\n", 1)[1]
+        raw_add_tests = re.findall(r"^\s*add_test\((.*)\)$", labelled, re.M)
         self.assertEqual(len(raw_add_tests), 2)  # _basalt_labelled_test(${ARGN}) and model_layering (labelled cpu)
         self.assertIn("NAME model_layering", raw_add_tests[1])
 

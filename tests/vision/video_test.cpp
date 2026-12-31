@@ -77,6 +77,15 @@ void rules() {
                                               std::to_string(b.oh) + " (got " + std::to_string(s.w) + "x" + std::to_string(s.h) + ")");
     }
     check(fit_video(4, 4000, 10, o).w == 0, "an aspect ratio past 200 is refused");
+    // an encoder request: a path with spaces in quotes, the server's \\ and \" escapes undone
+    std::string video, output, err;
+    VideoOptions asked;
+    check(parse_encv("ENCV /tmp/a.mp4 /tmp/a.sve fps=1 max_frames=8", video, output, asked, err) && video == "/tmp/a.mp4" &&
+              output == "/tmp/a.sve" && asked.fps == 1 && asked.max_frames == 8, "plain paths and options are read");
+    check(parse_encv(R"(ENCV "C:\\my dir\\a.mp4" "C:\\my \"dir\"\\a.sve" fps=2)", video, output, asked, err) &&
+              video == R"(C:\my dir\a.mp4)" && output == R"(C:\my "dir"\a.sve)" && asked.fps == 2, "quoted paths are read");
+    check(!parse_encv("ENCV /tmp/a.mp4", video, output, asked, err) && !parse_encv("ENCV a b fps=x", video, output, asked, err),
+          "a request without its output, or with a bad option, is refused");
     // the patch row: channel, frame of the pair, row, column; a lone last frame pairs with itself
     const Size c{32, 32};
     std::vector<uint8_t> fr((size_t) 3 * 32 * 32 * 3);

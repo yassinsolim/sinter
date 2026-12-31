@@ -98,6 +98,14 @@ class Parts(unittest.TestCase):
             self.assertEqual(m.at(n)[0], files[k])
         self.assertEqual(M.verify_all(files[0]), [])
 
+    def test_an_empty_last_section_split_in_place(self):
+        pack = self.dir / "empty" / "E.basalt"
+        pack.parent.mkdir()
+        write_pack(pack, {"a": b"a" * (5 * MIB), "b": b"b" * (5 * MIB), "end": b""})
+        files = M.split_in_place(str(pack), 9 * MIB)
+        self.assertEqual(len(files), 2)
+        self.assertEqual(M.verify_all(files[0]), [])
+
     def test_versions(self):
         files = self.cut()
         for f in files:

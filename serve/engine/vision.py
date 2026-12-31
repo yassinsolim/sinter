@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
-from serve.engine.image_source import VIDEO, ImageSources, load_image
+from serve.engine.image_source import VIDEO, ImageSources, load_image, to_rgb
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -454,7 +454,7 @@ class Vision:
             bg.paste(im, mask=im.split()[-1])
             im = bg
         elif im.mode != "RGB":
-            im = im.convert("RGB")
+            im = to_rgb(im)
         out = io.BytesIO()
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
@@ -557,7 +557,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
+            self.proc.stdin.write(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip() + "\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True

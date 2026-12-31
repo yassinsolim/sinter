@@ -30,6 +30,7 @@ MARK0 = 0xF2400                         # the marks of the dialect's own tokens 
 MAX_EFFORT = 0.99
 _NAME = re.compile(r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")')   # a call object's own name, first key
 _ARGS = re.compile(r'"args"\s*:')
+_JSON_PIECE = re.compile(r'[^"\\\x00-\x1f]+|.', re.S)             # the text of a string, or one character of its syntax
 
 
 class _Blocks:
@@ -45,6 +46,7 @@ class _Blocks:
         self.call: ToolCall | None = None
         self.head = ""                  # the call's `{"name":...,"args":` prefix, once read
         self.raw = ""                   # the call's JSON so far
+        self.quoted = self.escaping = False     # where it stops: inside a string, right after its backslash
         self.streamed = 0               # characters of its arguments already streamed
         self.json = frontend.JsonPrefix()   # the arguments read: up to where they can be closed
         self.fed = 0                    # characters of the arguments fed to it
@@ -135,7 +137,7 @@ class _Blocks:
             return
         self.call = ToolCall(name=name, arguments={})
         self.state, self.head, self.raw, self.streamed, self.started = "call", "", "", 0, False
-        self.json, self.fed = frontend.JsonPrefix(), 0
+        self.json, self.fed, self.quoted, self.escaping = frontend.JsonPrefix(), 0, False, False
         self._start(out)
 
     def _start(self, out: list) -> None:
@@ -147,7 +149,7 @@ class _Blocks:
             if not m:
                 return
             try:
-                self.call.name = json.loads(m.group(1))
+                self.call.name = frontend.load_json(m.group(1))
             except ValueError:
                 return
         if not self.stream_tools:
@@ -176,6 +178,21 @@ class _Blocks:
             out.append(Event("tool_args", args[self.streamed:self.json.safe], call=self.call))
             self.streamed = self.json.safe
 
+    def _escaped(self, text: str) -> str:
+        """`text`, the next of the call's JSON, with a control character written raw inside a string escaped."""
+        parts = []
+        for part in _JSON_PIECE.findall(text):
+            if self.escaping:
+                self.escaping = False
+            elif part == "\\":
+                self.escaping = self.quoted
+            elif part == '"':
+                self.quoted = not self.quoted
+            elif self.quoted and part < " ":
+                part = json.dumps(part)[1:-1]
+            parts.append(part)
+        return "".join(parts)
+
     def _call(self, out: list) -> bool:
         end = self.buf.find(END)
         keep = 0 if end >= 0 else frontend.hold_back(self.buf, (END,))
@@ -187,7 +204,7 @@ class _Blocks:
             if end >= 0:
                 self.state = "between"
             return end >= 0
-        self.raw += take
+        self.raw += self._escaped(take)
         self._start(out)
         self._stream_args(out)
         if end < 0:
@@ -198,15 +215,22 @@ class _Blocks:
 
     def _end_call(self, out: list) -> None:
         try:
-            obj = json.loads(self.raw)
+            obj = frontend.load_json(self.raw)
         except ValueError:
             obj = None
-        name = obj.get("name") if isinstance(obj, dict) and isinstance(obj.get("name"), str) else ""
+        if not isinstance(obj, dict):   # no call can be read from it: text, or an announced call left unfinished
+            if self.started:
+                self._close_args(out)
+            else:
+                out.append(Event("content", TOOL_JSON + self.raw))
+            self.call = None
+            return
+        name = obj.get("name") if isinstance(obj.get("name"), str) else ""
         name = name or self.call.name
-        args = obj.get("args", {}) if isinstance(obj, dict) else {}
+        args = obj.get("args", {})
         if not isinstance(args, dict):
             args = {}
-        if not name or (not self.call.name and not isinstance(obj, dict)):
+        if not name:
             out.append(Event("content", TOOL_JSON + self.raw))      # a marker whose JSON names no function: text
             self.call = None
             return
@@ -220,10 +244,16 @@ class _Blocks:
         out.append(Event("tool_call", call=ToolCall(name=name, arguments=args, id=self.call.id)))
         self.call = None
 
+    def _close_args(self, out: list) -> None:
+        """Closes the arguments an unfinished call streamed into valid JSON."""
+        close = self.json.closer if self.streamed else "{}"
+        if close:
+            out.append(Event("tool_args", close, call=self.call))
+
     def _whole(self) -> bool:
         """The call's JSON parses whole: a name and an object of arguments."""
         try:
-            obj = json.loads(self.raw)
+            obj = frontend.load_json(self.raw)
         except ValueError:
             return False
         return isinstance(obj, dict) and isinstance(obj.get("args"), dict) \
@@ -258,9 +288,7 @@ class _Blocks:
                 self._end_call(out)
             elif self.stream_tools and self.call is not None and self.started:
                 self._stream_args(out)
-                close = self.json.closer if self.streamed else "{}"
-                if close:
-                    out.append(Event("tool_args", close, call=self.call))
+                self._close_args(out)
             elif not self.call.name and not self.started:
                 out.append(Event("content", TOOL_JSON + self.raw + pending))
             self.call = None
@@ -473,15 +501,8 @@ class _XmlCalls(frontend.CodeTracker):
             props = frontend._tool_properties(self.tools.get(name))
             args = {}
             for key, text, flag in params:
-                if flag == "true":
-                    args[key] = text
-                elif flag == "false":
-                    try:
-                        args[key] = json.loads(text)
-                    except ValueError:
-                        args[key] = text
-                else:
-                    args[key] = frontend._decode_param(text, props.get(key))
+                args[key] = text if flag == "true" else \
+                    frontend._decode_param(text, None if flag == "false" else props.get(key))
         call = ToolCall(name=name, arguments=args)
         out = [Event("tool_start", call=call),
                Event("tool_args", json.dumps(args, ensure_ascii=False, separators=(",", ":")), call=call)] \

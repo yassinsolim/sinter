@@ -31,7 +31,10 @@ class Handler(BaseHTTPRequestHandler):
             threading.Event().wait(2)
             return
         body = content[4:] if content.startswith("RAW:") else json.dumps({"choices": [{"message": {"content": content}}]})
-        self.send_response(int(code))
+        self.send_response(200 if code == "cut" else int(code))
+        if code == "cut":
+            self.send_header("Transfer-Encoding", "chunked")
+            body = "ffff\r\n" + body
         self.end_headers()
         self.wfile.write(body.encode())
 
@@ -86,6 +89,12 @@ class Client(unittest.TestCase):
                 llm.chat(s.cfg, [{"role": "user", "content": "x"}])
             self.assertIn("HTTP 401", str(cm.exception))
             self.assertNotIn("sekrit", str(cm.exception))
+
+    def test_a_reply_cut_short_is_an_llm_error(self):
+        with Server() as s:
+            say("an answer", code="cut")
+            with self.assertRaises(llm.LLMError):
+                llm.chat(s.cfg, [{"role": "user", "content": "x"}])
 
     def test_review_footer_names_the_model(self):
         body = cr.review("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n", "", "",
@@ -194,6 +203,10 @@ class CodeReview(unittest.TestCase):
         self.assertEqual(len(chunks), 1)
         self.assertIn("L11: +int y = *p;", chunks[0])
         self.assertTrue(any("x.ids" in s for s in skipped))
+
+    def test_only_a_newline_ends_a_line(self):
+        text = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,3 @@\n a = 1\n+b = '\f\u2028'\n+c = 3\n"
+        self.assertIn("L3: +c = 3", cr.annotate(text, 10000).split("\n"))
 
     def test_findings_are_ranked_with_file_and_line(self):
         reply = json.dumps({"summary": "Changes pointer handling.", "verdict": "merge_with_changes", "findings": [

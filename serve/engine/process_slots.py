@@ -175,7 +175,7 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
         already waiting go first."""
-        entry = [plen]
+        entry = [plen, after_epoch]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -189,9 +189,12 @@ class EngineSlots:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
-                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads.
+                    # One that has itself given way and not had its turn back would wait for this one, so it holds
+                    # nobody up
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                        shorter = any(e is not entry and e[0] * 2 <= plen and (e[1] is None or self.ctl_epoch > e[1])
+                                      for e in self.wait_lens)
                     if self.alive() and not shorter:
                         acquired = True
                         break

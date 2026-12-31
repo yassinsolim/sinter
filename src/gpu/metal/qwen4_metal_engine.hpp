@@ -64,7 +64,6 @@ struct SamplingParams {
     float top_p = 0.95f;            // >= 1.0 disables top-p
     float min_p = 0.0f;             // <= 0.0 disables min-p
     uint64_t seed = 0;              // 0 = random_device
-    std::vector<std::string> stop;  // optional stop sequences
 };
 
 /// Callback invoked for each generated token's UTF-8 piece. Return false to abort generation early.

@@ -229,6 +229,7 @@ class EngineBatch:
                         if slot is None:
                             # prefer the slot holding this prompt's start, else the longest unused
                             refresh = False
+                            due = time.monotonic() + 10.0
                             with self.slot_cv:
                                 while True:
                                     if any(not self.slot_busy[b] and self.slot_held[b] > 0
@@ -265,9 +266,14 @@ class EngineBatch:
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=10.0)
+                                    self.slot_cv.wait(timeout=max(0.0, due - time.monotonic()))
                                     if cancel.is_set():
                                         return
+                                    if time.monotonic() >= due:
+                                        break
+                            if slot is None and not refresh:
+                                yield None                      # heartbeat, outside the lock
+                                continue
                             if refresh:
                                 if not holding:
                                     ok = yield from self._take_control(cancel, size())
@@ -291,10 +297,10 @@ class EngineBatch:
                             note(slot)
                             self._yielded = None
                             yields += 1
+                            with self.slot_cv:
+                                ctl_epoch = self.ctl_epoch      # before the release: who takes the lines next counts
                             self._release_control()
                             holding = False
-                            with self.slot_cv:
-                                ctl_epoch = self.ctl_epoch
                             ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch)
                             if not ok:
                                 return

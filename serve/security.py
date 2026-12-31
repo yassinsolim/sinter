@@ -33,10 +33,10 @@ def api_key_of(value) -> str:
 
 
 def api_key_from_file(path: str) -> str:
-    """The key in the first line of `path`. A file that cannot be read, or whose first line holds no key, raises
-    ValueError: it never means "no key"."""
+    """The key in the first line of `path` (UTF-8, with or without a byte order mark). A file that cannot be read, or
+    whose first line holds no key, raises ValueError: it never means "no key"."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             line = f.readline()
     except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"--api-key-file {path}: {e}") from None

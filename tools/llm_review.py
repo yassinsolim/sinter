@@ -4,6 +4,7 @@
 Configuration comes from the environment: LLM_API_KEY, LLM_BASE_URL (the API root, e.g. https://host/v1) and CODE_REVIEW_MODEL.
 The community review can only choose a label: every failure of the call or of its answer is "needs_human".
 """
+import http.client
 import json
 import os
 import sys
@@ -79,7 +80,7 @@ def chat(cfg, messages, max_tokens=MAX_OUTPUT_TOKENS, timeout=TIMEOUT_S, effort=
                 params["max_tokens"] = params.pop("max_completion_tokens")
                 continue
             raise LLMError(f"HTTP {code}" + (f": {msg}" if msg else "")) from None
-        except (OSError, ValueError, KeyError, IndexError, TypeError, urllib.error.URLError) as e:
+        except (OSError, ValueError, KeyError, IndexError, TypeError, http.client.HTTPException) as e:
             raise LLMError(type(e).__name__) from None
     else:
         raise LLMError("the provider refused every parameter form")

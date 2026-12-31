@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import re
 import uuid
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -38,6 +40,32 @@ _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
 _APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a word ("it's", "don't")
+_SURROGATE = re.compile("[\ud800-\udfff]")            # half of a pair: no UTF-8 body can carry it
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite(number: str) -> float:
+    value = float(number)
+    if math.isinf(value):
+        raise ValueError(f"{number} is out of range")
+    return value
+
+
+def load_json(text: str):
+    """JSON the model wrote, as a value every reply can carry: ValueError for NaN, Infinity, a number that overflows
+    to one and nesting too deep to read. An escaped lone surrogate becomes U+FFFD."""
+    try:
+        value = json.loads(text, parse_constant=_no_constant, parse_float=_finite)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    if "\\u" in text:
+        written = json.dumps(value, ensure_ascii=False)
+        if _SURROGATE.search(written):
+            value = json.loads(_SURROGATE.sub("\ufffd", written))
+    return value
 
 
 def _tail(text: str, tag: str) -> str:
@@ -299,7 +327,7 @@ def _decode_param(value: str, schema) -> object:
     if text:
         return None if null and value.strip() == "null" else value
     try:
-        return json.loads(value)
+        return load_json(value)
     except ValueError:
         return value
 
@@ -315,7 +343,7 @@ def _deref(root: dict, schema):
         cur = root
         for part in ref[2:].split("/"):
             if isinstance(cur, dict):
-                cur = cur.get(part)
+                cur = cur.get(unquote(part).replace("~1", "/").replace("~0", "~"))
             elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
                 cur = cur[int(part)]
             else:
@@ -337,13 +365,29 @@ def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
         out.append(schema)
 
 
+def _resolved(root: dict, prop):
+    """A property's schema with its $ref links followed, as the tool-call grammar reads it: {} for a dangling one. A
+    union branch is followed too, except to an enum or const, which the grammar takes as text only when inline."""
+    prop = _deref(root, prop)
+    if not isinstance(prop, dict):
+        return {} if prop is None else prop
+    for form in ("oneOf", "anyOf", "allOf"):
+        if isinstance(prop.get(form), list) and any(isinstance(b, dict) and "$ref" in b for b in prop[form]):
+            targets = [(b, _deref(root, b)) for b in prop[form]]
+            prop = {**prop, form: [t if isinstance(t, dict) and not t.keys() & {"enum", "const"} else b
+                                   for b, t in targets]}
+    return prop
+
+
 def _tool_properties(tool: dict | None) -> dict:
-    """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
-    properties of every variant, string enums united, as the tool-call grammar does."""
+    """A tool's parameter schemas by name, $ref links followed. Parameters sent as a union ({"properties": {},
+    "oneOf": [...]}) take the properties of every variant, string enums united, as the tool-call grammar does."""
     params = (tool or {}).get("parameters") or {}
     props = params.get("properties") if isinstance(params, dict) else None
-    if props or not isinstance(params, dict):
-        return props or {}
+    if props:
+        return {name: _resolved(params, prop) for name, prop in props.items()}
+    if not isinstance(params, dict):
+        return {}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:
@@ -351,8 +395,7 @@ def _tool_properties(tool: dict | None) -> dict:
     merged = {}
     for v in variants:
         for name, prop in v["properties"].items():
-            value = _deref(params, prop)
-            value = value if value is not None else {}
+            value = _resolved(params, prop)
             cur = merged.get(name)
             if cur is None:
                 merged[name] = value

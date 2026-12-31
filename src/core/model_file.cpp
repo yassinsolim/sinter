@@ -115,6 +115,7 @@ struct JsonParser {
     const char* p;
     const char* end;
     const char* begin;
+    size_t array_keep;
     std::string err;
 
     bool fail(const char* what) {
@@ -258,7 +259,7 @@ struct JsonParser {
             for (;;) {
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
+                if (v.items.size() < array_keep) v.items.push_back(std::move(child));
                 ++v.count;
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -277,8 +278,8 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
-    JsonParser ps{text, text + n, text, {}};
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, size_t array_keep) {
+    JsonParser ps{text, text + n, text, array_keep, {}};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();

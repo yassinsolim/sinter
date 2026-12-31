@@ -233,6 +233,28 @@ class Scans(unittest.TestCase):
         self.assertEqual(items[1]["image_url"], "data:image/jpeg;base64," + b64(picture))
         self.assertTrue(items[2]["text"].startswith("[page 2]\nLogo page\n\n[page 3]\nwords words"), items[2]["text"])
 
+    def test_an_image_that_cannot_be_decoded_does_not_hide_the_scan(self):
+        import pypdf
+        scan = jpeg(640, 480)
+        page = pypdf.PdfReader(io.BytesIO(make_pdf([scan]))).pages[0]
+        name = page.images.keys()[0]
+        good = page.images[name]
+
+        class Images:
+            def keys(self):
+                return ["/Bad", name]
+
+            def __getitem__(self, key):
+                if key == "/Bad":
+                    raise NotImplementedError("unsupported filter /JBIG2Decode")
+                return good
+
+            def __iter__(self):
+                return (self[k] for k in self.keys())
+
+        found = documents._scan_of(mock.Mock(images=Images()), 1)
+        self.assertEqual(found, "data:image/jpeg;base64," + b64(scan))
+
     def test_a_tiny_image_is_not_a_scan(self):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             anthropic_doc(make_pdf([jpeg(16, 16)]))]}]})
@@ -248,6 +270,12 @@ class TextDocuments(unittest.TestCase):
         coded, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             anthropic_doc(b"line one\r\nline two\n\n\n\nend", "notes.md", "text/plain")]}]})
         self.assertEqual(coded, plain)
+
+    def test_base64_wrapped_in_lines(self):
+        block = anthropic_doc(b"one line that is long enough to wrap", "a.txt", "text/plain")
+        whole = documents.expand_documents([block])
+        block["source"]["data"] = "\r\n".join(block["source"]["data"][i:i + 16] for i in range(0, 64, 16))
+        self.assertEqual(documents.expand_documents([block]), whole)
 
     def test_content_source_keeps_its_blocks(self):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
@@ -315,6 +343,43 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(XLSX, media, "q3.xlsx"), '<document name="q3.xlsx" sheets="1">\n[sheet Sales]\n'
                          'Region | Units\nSouth | 52 | TRUE | top\n</document>')
 
+    def sheet(self, cells: str) -> str:
+        with zipfile.ZipFile(io.BytesIO(XLSX)) as z:
+            parts = {n: z.read(n) for n in z.namelist()}
+        parts["xl/worksheets/sheet1.xml"] = f"<worksheet {S}><sheetData><row>{cells}</row></sheetData></worksheet>"
+        return self.read(office(parts), name="s.xlsx").split("[sheet Sales]\n")[1].removesuffix("\n</document>")
+
+    def test_excel_values_stay_in_their_columns(self):
+        self.assertEqual(self.sheet('<c r="A1"><v>7</v></c><c r="C1"><v>50</v></c><c r="D1"><v>1</v></c>'), "7 |  | 50 | 1")
+        self.assertEqual(self.sheet('<c r="B1"><v>7</v></c><c><v>50</v></c>'), " | 7 | 50")
+        self.assertEqual(self.sheet('<c r="A1"><v>7</v></c><c r="ZZZ1"><v>50</v></c>'), "7 | 50")   # past Excel's last column
+
+    def word(self, body: str) -> str:
+        data = office({"word/document.xml": f'<w:document {W} xmlns:mc="http://schemas.openxmlformats.org/'
+                       f'markup-compatibility/2006"><w:body>{body}</w:body></w:document>'})
+        return self.read(data, name="d.docx").removeprefix('<document name="d.docx">\n').removesuffix("\n</document>")
+
+    def test_word_content_controls_text_boxes_and_nested_tables(self):
+        def p(text):
+            return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+        def table(*cells):
+            return "<w:tbl><w:tr>" + "".join(f"<w:tc>{c}</w:tc>" for c in cells) + "</w:tr></w:tbl>"
+
+        self.assertEqual(self.word(p("a") + f"<w:sdt><w:sdtContent>{p('b')}{table(p('c'), p('d'))}</w:sdtContent></w:sdt>"),
+                         "a\nb\nc | d")
+        box = f"<w:txbxContent>{p('boxed')}</w:txbxContent>"
+        self.assertEqual(self.word("<w:p><w:r><w:t>a</w:t><mc:AlternateContent><mc:Choice>" + box + "</mc:Choice><mc:Fallback>"
+                                   + box + "</mc:Fallback></mc:AlternateContent></w:r></w:p>"), "a\nboxed")
+        self.assertEqual(self.word(table(p("a") + table(p("in"), p("ner")), p("b"))), "a in ner | b")
+
+    def test_a_line_break_on_a_slide(self):
+        with zipfile.ZipFile(io.BytesIO(PPTX)) as z:
+            parts = {n: z.read(n) for n in z.namelist()}
+        parts["ppt/slides/slide1.xml"] = (f'<p:sld xmlns:p="x" {A}><a:p><a:r><a:t>one</a:t></a:r><a:br/><a:r><a:t>two</a:t>'
+                                          '</a:r></a:p></p:sld>')
+        self.assertIn("[slide 2]\none\ntwo\n", self.read(office(parts), name="d.pptx"))
+
     def test_every_api_reads_them(self):
         data_url = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + b64(DOCX)
         responses = input_messages({"input": [{"role": "user", "content": [
@@ -333,6 +398,10 @@ class OfficeFiles(unittest.TestCase):
             with self.assertRaises(ValueError) as e:
                 self.read(office({"word/document.xml": f"<w:document {W}>" + " " * 200 + "</w:document>"}))
             self.assertIn("larger than", str(e.exception))
+        newer = bytearray(DOCX)
+        newer[newer.index(b"PK\x01\x02") + 6] = 99                 # the version needed to extract
+        with self.assertRaisesRegex(ValueError, r"is not a Word \(\.docx\) file"):
+            self.read(bytes(newer), word)
 
     def test_relative_ooxml_targets_and_external_links_ignored(self):
         rel_pptx = office({

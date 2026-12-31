@@ -12,6 +12,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import errno
 import faulthandler
 import json
 import math
@@ -124,6 +125,13 @@ def check_listener(host: str, port: int, flag: str) -> None:
     Server((host, port), BaseHTTPRequestHandler).server_close()
 
 
+def listen_problem(host: str, port: int, flag: str, e: OSError) -> str:
+    """Why check_listener could not listen, as one line. Windows answers EACCES for a port another program holds."""
+    if e.errno == errno.EADDRINUSE or (os.name == "nt" and e.errno == errno.EACCES):
+        return f"port {port} is in use ({flag} N)"
+    return f"cannot listen on {host} port {port} ({e.strerror or e})"
+
+
 def check_web_listener(a) -> str:
     """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
     if a.web_host is not None and a.web_port is None:
@@ -134,8 +142,8 @@ def check_web_listener(a) -> str:
     if a.web_port is not None:
         try:                                             # fail fast if the web port is taken
             check_listener(web_host, a.web_port, "--web-port")
-        except OSError:
-            raise ValueError(f"port {a.web_port} is in use (--web-port N)") from None
+        except OSError as e:
+            raise ValueError(listen_problem(web_host, a.web_port, "--web-port", e)) from None
     return web_host
 
 
@@ -712,8 +720,8 @@ def main() -> int:
     try:                                                # fail fast if the port is taken
         check_listener(a.host, a.port, "--port")
         web_host = check_web_listener(a)
-    except OSError:
-        fail(f"port {a.port} is in use (--port N)")
+    except OSError as e:
+        fail(listen_problem(a.host, a.port, "--port", e))
     except ValueError as e:
         fail(str(e))
     split = a.web_port is not None

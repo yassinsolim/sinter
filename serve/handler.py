@@ -314,8 +314,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path == "/v1/messages":
                 data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
             elif path == "/v1/responses":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
-                                                            ensure_ascii=False).encode() + b"\n\n"
+                data = b"event: error\ndata: " + json.dumps(
+                    {"type": "error", "sequence_number": 0, "code": err.get("code"), "message": err.get("message"), "param": None},
+                    ensure_ascii=False).encode() + b"\n\n"
             else:
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
@@ -338,11 +339,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
+            if "error" in obj and request_path(self.path).startswith("/v1/messages"):
+                obj = {"type": "error", **obj}          # Anthropic's envelope
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")   # a request's text may be echoed
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
@@ -815,11 +818,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(e.status, responses_error_body(str(e)))
                 else:
                     self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
-            except ValueError as e:
+            except (ValueError, OverflowError, RecursionError) as e:
+                message = "the request is nested too deeply" if isinstance(e, RecursionError) else str(e)
                 if path == "/v1/responses":
-                    self._json(400, responses_error_body(str(e)))
+                    self._json(400, responses_error_body(message))
                 else:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": message}})
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except ServerStarting as e:
