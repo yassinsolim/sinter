@@ -282,6 +282,70 @@ class VerifyPackTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("does not match the source tensors", out)
 
+    def test_a_damaged_layout_or_index_is_a_failed_verify_not_a_crash(self):
+        """A bit-flip in experts.layout or dense.index (its sha256 recomputed, so the section is
+        valid) must come out as a failed verification, not as AttributeError/IndexError."""
+        gguf, pack = self._build_pack("flip")
+        m = ModelFile(str(pack))
+        lay_off, lay_size = m.section("experts.layout")
+        idx_off, idx_size = m.section("dense.index")
+        header_count = m.read("experts.layout").index(b"(n_expert") + 9   # a digit inside the counts
+        # a digit inside the middle data row's offset column: name + "0 2 " prefix
+        idx_number = m.read("dense.index").index(b"blk.0.attn_q.weight") + len(b"blk.0.attn_q.weight 0 2 ") + 1
+        cases = [
+            ("layout_header", "experts.layout", header_count),
+            ("layout_row_number", "experts.layout", lay_size - 12),
+            ("dense_index_row_number", "dense.index", idx_number),
+        ]
+        for label, section, pos in cases:
+            with self.subTest(label=label):
+                bad_pack = self.t / f"flip_{label}.basalt"
+
+                def flip(name, data, at=pos):
+                    if name != section:
+                        return data
+                    b = bytearray(data)
+                    b[at] ^= 0x20
+                    return bytes(b)
+
+                rewrite_pack(pack, bad_pack, flip)
+                ok, out = run_verify(bad_pack, str(gguf), workers=2)
+                self.assertFalse(ok, (label, out))
+                self.assertNotIn("Traceback", out)
+                self.assertIn(f"{section}: ", out)
+
+    def test_a_damaged_layout_or_index_is_a_failed_verify_not_a_crash(self):
+        """A bit-flip in experts.layout or dense.index (its sha256 recomputed, so the section is
+        valid) must come out as a failed verification, not as AttributeError/IndexError."""
+        gguf, pack = self._build_pack("flip")
+        m = ModelFile(str(pack))
+        lay_off, lay_size = m.section("experts.layout")
+        idx_off, idx_size = m.section("dense.index")
+        header_count = m.read("experts.layout").index(b"(n_expert") + 9   # a digit inside the counts
+        # a digit inside the middle data row's offset column: name + "0 2 " prefix
+        idx_number = m.read("dense.index").index(b"blk.0.attn_q.weight") + len(b"blk.0.attn_q.weight 0 2 ") + 1
+        cases = [
+            ("layout_header", "experts.layout", header_count),
+            ("layout_row_number", "experts.layout", lay_size - 12),
+            ("dense_index_row_number", "dense.index", idx_number),
+        ]
+        for label, section, pos in cases:
+            with self.subTest(label=label):
+                bad_pack = self.t / f"flip_{label}.basalt"
+
+                def flip(name, data, at=pos):
+                    if name != section:
+                        return data
+                    b = bytearray(data)
+                    b[at] ^= 0x20
+                    return bytes(b)
+
+                rewrite_pack(pack, bad_pack, flip)
+                ok, out = run_verify(bad_pack, str(gguf), workers=2)
+                self.assertFalse(ok, (label, out))
+                self.assertNotIn("Traceback", out)
+                self.assertIn(f"{section}: ", out)
+
     def test_converted_tensor_with_and_without_source_sha256_and_corruptions(self):
         gguf, pack = self._build_pack("conv")
         m = ModelFile(str(pack))

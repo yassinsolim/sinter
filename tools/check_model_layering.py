@@ -13,6 +13,9 @@ NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|Inkl
 MODEL_FILES = {
     "src/gpu/metal/qwen4_metal_engine.cpp": "qwen4exp",
     "src/gpu/metal/qwen4_metal_engine.hpp": "qwen4exp",
+    "src/gpu/metal/qwen4_metal_engine_ops.cpp": "qwen4exp",
+    "src/gpu/metal/qwen4_metal_disk_cache.cpp": "qwen4exp",
+    "src/gpu/metal/qwen4_metal_disk_cache.hpp": "qwen4exp",
 }
 status = 0
 

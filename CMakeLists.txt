@@ -76,18 +76,24 @@ if(BASALT_BACKEND STREQUAL "METAL")
 
   add_executable(sinter-run
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_run.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_disk_cache.cpp)
   target_include_directories(sinter-run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
   target_link_libraries(sinter-run PRIVATE sinter_metal model_file tokenizer ple_reader platform Threads::Threads)
 
   add_executable(sinter-serve
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/sinter_serve.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_disk_cache.cpp)
   target_include_directories(sinter-serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
   target_link_libraries(sinter-serve PRIVATE sinter_metal model_file tokenizer ple_reader platform Threads::Threads)
   if(BUILD_TESTING)
     get_target_property(_sinter_ml_path sinter_metallib SINTER_METALLIB_PATH)
-    add_executable(test_metal_kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_kernels.cpp)
+    add_executable(test_metal_kernels
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_kernels.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_metal_qwen4_ops.cpp)
     target_link_libraries(test_metal_kernels PRIVATE sinter_metal platform)
     add_test(NAME metal_kernels COMMAND test_metal_kernels "${_sinter_ml_path}")
 
@@ -110,14 +116,18 @@ if(BASALT_BACKEND STREQUAL "METAL")
     target_link_libraries(ple_reader_concurrency_test PRIVATE ple_reader platform warnings Threads::Threads)
     add_executable(test_ple_hash
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_ple_hash.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_disk_cache.cpp)
     target_include_directories(test_ple_hash PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
     target_link_libraries(test_ple_hash PRIVATE sinter_metal model_file tokenizer ple_reader platform warnings Threads::Threads)
     add_test(NAME ple_hash_parity COMMAND test_ple_hash)
     add_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
     add_executable(test_qwen4_parity
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal/test_qwen4_parity.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp)
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_engine_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal/qwen4_metal_disk_cache.cpp)
     target_include_directories(test_qwen4_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/metal)
     target_link_libraries(test_qwen4_parity PRIVATE sinter_metal model_file tokenizer ple_reader platform warnings Threads::Threads)
     add_test(NAME qwen4_parity COMMAND test_qwen4_parity "" "${_sinter_ml_path}")

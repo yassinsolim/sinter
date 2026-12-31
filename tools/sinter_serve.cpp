@@ -10,6 +10,7 @@
 //   - Drops straight into OMP's `llama.cpp` provider discovery on `127.0.0.1:8080`
 #include "qwen4_metal_engine.hpp"
 #include "sinter_serve_chat.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -19,7 +20,6 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <unistd.h>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -448,7 +448,7 @@ public:
             ++open_;
         }
         const auto close = [this, fd] {
-            ::close(fd);
+            basalt::platform::close_fd(fd);
             std::lock_guard<std::mutex> lock(mu_);
             --open_;
             done_.notify_all();
@@ -502,7 +502,7 @@ int listen_on(const std::string& host, uint16_t port) {
     if (fd >= 0) ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     if (fd < 0 || ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, 64) != 0) {
         std::fprintf(stderr, "sinter-serve: cannot listen on %s:%u: %s\n", host.c_str(), port, std::strerror(errno));
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0) basalt::platform::close_fd(fd);
         return -1;
     }
     return fd;
@@ -601,7 +601,7 @@ int main(int argc, char** argv) {
         // Out of descriptors: the pending connection stays readable, so wait for one to close.
         else if (errno == EMFILE || errno == ENFILE) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    ::close(sfd);
+    basalt::platform::close_fd(sfd);
     connections.wait();
     reaper.join();
     st.unload_now();
