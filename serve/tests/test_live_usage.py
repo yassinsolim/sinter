@@ -620,6 +620,17 @@ class UsageAndStatus(unittest.TestCase):
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
 
+    def test_v1_status_counts_every_running_request(self):
+        before = json.loads(self.request("/v1/status")[1])["activity"]
+        self.addCleanup(self.svc.status.update, dict(self.svc.status))
+        self.addCleanup(self.svc.live_reqs.clear)
+        for i in range(3):
+            self.svc.live_reqs[i] = ({"busy": True, "first_token": None}, [])
+        self.svc.status.update(busy=True, queued=2)
+        activity = json.loads(self.request("/v1/status")[1])["activity"]
+        self.assertEqual(activity["in_flight"], 5)
+        self.assertEqual(activity["requests"], before["requests"] + 3)
+
     def test_v1_status_elastic_kv_ceiling(self):
         """The ceiling is the engine's latest INFO elastic_kv_ceiling, as it moves."""
         self.assertFalse(hasattr(self.engine, "info"))                    # the mock reports no facts

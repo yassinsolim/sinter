@@ -5,6 +5,7 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +20,7 @@ import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
+from test_checkpoint import small_checkpoint  # noqa: E402
 
 
 # ---- verbatim reference implementations prior to lossless perf optimizations
@@ -295,6 +297,48 @@ class ModelFileAppendUndoTest(unittest.TestCase):
             self.assertEqual(len(saved_head), HEADER_BYTES)
             undo_append(str(pack_a), str(undo))
             self.assertEqual(pack_a.read_bytes(), before_a)
+
+
+class Nvfp4ProjectionWidthTest(unittest.TestCase):
+    """An NVFP4 projection's file shape is [rows, columns / 2]: every reader of one takes the full width."""
+
+    COLS = 64
+
+    def projection(self, rng, name, rows):
+        """(checkpoint tensors, decoded values) of an NVFP4 projection whose values are exactly BF16."""
+        codes = rng.integers(0, 256, size=(rows, self.COLS // 2), dtype=np.uint8)
+        scales = rng.integers(0x38, 0x48, size=(rows, self.COLS // 16), dtype=np.uint8)
+        e2m1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float32)
+        x = np.stack([e2m1[codes & 15], e2m1[codes >> 4]], axis=2).reshape(rows, self.COLS)
+        x = x * np.repeat(S.fp8_e4m3_table()[scales] * np.float32(0.5), 16, axis=1)
+        return {name + ".weight": ("U8", codes.shape, codes.tobytes()),
+                name + ".weight_scale": ("F8_E4M3", scales.shape, scales.tobytes()),
+                name + ".weight_scale_2": ("F32", (), np.float32(0.5).tobytes())}, x
+
+    def test_indexer_and_draft_projections_keep_every_column(self):
+        rng = np.random.default_rng(5)
+        q_rows, k_rows = 512, 128       # the config's 4 indexer heads of 128, then the key head
+        indexer, qk = self.projection(rng, "model.language_model.layers.0.self_attn.indexer.index_qk_proj", q_rows + k_rows)
+        draft, mtp = self.projection(rng, "mtp.layers.0.self_attn.q_proj", 48)
+        want = {"blk.0.indexer.q_proj.weight": qk[:q_rows], "blk.0.indexer.k_proj.weight": qk[q_rows:],
+                "mtp.self_attn.q_proj.weight": mtp}
+        with tempfile.TemporaryDirectory() as tmp:
+            small_checkpoint(Path(tmp), {**indexer, **draft})
+            dense = C.CheckpointDense(C.Checkpoint(Path(tmp)), require_complete=False)
+            for name in ("blk.0.indexer.q_proj.weight", "blk.0.indexer.k_proj.weight"):
+                self.assertEqual(dense.tensors[name].ne, [self.COLS, len(want[name])])
+                self.assertEqual(len(dense.bytes(name)), dense.tensors[name].expected_bytes())
+            i8 = C.DenseInt8(dense)
+            with ThreadPool(1) as pool:
+                sec = np.frombuffer(b"".join(i8.chunks(pool)), np.uint8)
+        self.assertEqual(set(i8.tensors), set(want))
+        for name, x in want.items():
+            rec = i8.tensors[name]
+            self.assertEqual((rec["out"], rec["in"]), x.shape)
+            codes, scales = C.i8_quantize(x)
+            np.testing.assert_array_equal(sec[rec["offset"]:rec["offset"] + x.size].view(np.int8).reshape(x.shape), codes)
+            at = rec["scales_offset"]
+            np.testing.assert_array_equal(sec[at:at + 4 * len(x)].view(np.float32), scales)
 
 
 class BitExactPerfParityTest(unittest.TestCase):

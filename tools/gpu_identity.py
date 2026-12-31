@@ -101,7 +101,7 @@ def main() -> int:
             print(f"logits: {len(rows['ref'])} rows bitwise")
     if a.out:
         Path(a.out).write_text(json.dumps({"prompts": names, **results}))
-    print("GPU DIFFERS" if differs else "GPU IDENTICAL" + f" (logs: {logs})")
+    print(f"GPU {'DIFFERS' if differs else 'IDENTICAL'} (logs: {logs})")
     return 1 if differs else 0
 
 

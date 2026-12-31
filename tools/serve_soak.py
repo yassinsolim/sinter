@@ -144,6 +144,8 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
     except Exception as e:  # noqa: BLE001
         req.err = f"{type(e).__name__}: {e}"
     finally:
+        if req.cancelled:   # no usage came: count what the stream produced
+            req.tokens = len(req.chunks)
         conn.close()
         req.done = True
 
@@ -188,10 +190,6 @@ def run_topics(a, join_timeout=120):
     hung_threads = sum(1 for t in ths if t.is_alive())
     with lock:
         snap = list(reqs)
-    # the streams are cut at the deadline: count what they produced
-    for q in snap:
-        if q.cancelled and not q.tokens:
-            q.tokens = len(q.chunks)
     ser = series(snap, t0, t1, a.bin)
     print("bins of", a.bin, "s, total tok/s:", [round(x) for x in ser])
     skip = int(60 / a.bin)   # the first minute holds the admissions

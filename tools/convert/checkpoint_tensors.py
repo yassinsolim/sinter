@@ -98,6 +98,11 @@ class Tensor:
         return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210}[self.type_name]
 
 
+def _columns(dt: str, shape) -> int:
+    """Values in one row of a checkpoint tensor; NVFP4 codes (U8) hold two per byte."""
+    return int(np.prod(shape[1:])) * (2 if dt == "U8" else 1)
+
+
 def _index(how: str, n: int, first: int, v_heads: int = S.GDN_V_HEADS, k_heads: int = S.GDN_K_HEADS,
            head: int = S.GDN_HEAD) -> np.ndarray | None:
     if how in ("heads", "negexp"):
@@ -136,7 +141,7 @@ class CheckpointDense:
                 rows = shape[0] - self.qk_rows
                 qsrc, how = self._source(k, dt, shape)
                 for nm, r in (("indexer.q_proj.weight", (0, self.qk_rows)), ("indexer.k_proj.weight", (self.qk_rows, shape[0]))):
-                    self._add(f"blk.{m.group(1)}.{nm}", "BF16", k, "split", [shape[1], r[1] - r[0]], r, qsrc, how)
+                    self._add(f"blk.{m.group(1)}.{nm}", "BF16", k, "split", [_columns(dt, shape), r[1] - r[0]], r, qsrc, how)
                 continue
             rule = LAYER.get(m.group(2)) if m else GLOBAL.get(k)
             if rule is None:
@@ -150,9 +155,7 @@ class CheckpointDense:
                     raise S.ConvertError(f"{k}: a conv weight of shape {shape}")
                 ne = [shape[2], shape[0]]
             else:
-                # an NVFP4 source stores two values per byte: its file shape is [rows, columns / 2]
-                ne = [shape[1] * 2, shape[0]] if qsrc is not None and qsrc["kind"] == "nvfp4" \
-                    else list(reversed(shape))
+                ne = [_columns(dt, shape), shape[0]] if len(shape) == 2 else list(reversed(shape))
             if ty == "MAT":
                 ty = self._mat_type(k, ne)
             if ty in ("Q8_0", "Q6_K") and (len(ne) != 2 or ne[0] % 32):
@@ -263,10 +266,10 @@ class CheckpointDense:
         if t.qsrc is None:
             x = self.ck.values(t.src)
         else:
-            _, _, _, shape, _ = self.ck.t[t.src]
+            _, _, dt, shape, _ = self.ck.t[t.src]
             if len(shape) != 2:
                 raise S.ConvertError(f"{t.src} is quantized and has {len(shape)} dimensions; the reader takes 2")
-            cols = shape[1] * 2 if t.qsrc["kind"] == "nvfp4" else shape[1]
+            cols = _columns(dt, shape)
             x = _source_rows(t.qsrc, cols, shape[0], np.arange(shape[0]))
         if t.how in ("conv", "gconv"):
             x = x[:, 0, :]
@@ -384,8 +387,8 @@ class DenseInt8:
             short = n[len("mtp."):] if n.startswith("mtp.") else None
             short = short[len("layers.0."):] if short and short.startswith("layers.0.") else short
             if short in S.MTP_Q8:
-                shape = ck.t[n][3]
-                self.plan.append(("mtp." + short, int(np.prod(shape[1:])), int(shape[0]), ("mtp", n)))
+                _, _, dt, shape, _ = ck.t[n]
+                self.plan.append(("mtp." + short, _columns(dt, shape), int(shape[0]), ("mtp", n)))
         self.tensors, at = {}, 0
         for name, k, n, _ in self.plan:
             scales = at + k * n + (-(k * n)) % I8_ALIGN

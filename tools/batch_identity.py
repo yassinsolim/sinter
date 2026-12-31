@@ -45,8 +45,11 @@ class Engine:
                 break
 
     def send(self, line: str) -> None:
-        self.p.stdin.write(line + "\n")
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(line + "\n")
+            self.p.stdin.flush()
+        except OSError as e:
+            raise RuntimeError("the engine exited") from e
 
     def read(self) -> str:
         line = self.p.stdout.readline()
