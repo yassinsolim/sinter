@@ -29,6 +29,7 @@ sys.path.insert(0, str(HERE.parent))
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
+from model_sections import ConvertError  # noqa: E402
 
 CHUNK = 64 << 20
 CMP_CHUNK = 8 << 20
@@ -86,25 +87,37 @@ def _bytes_equal_2d(a: np.ndarray, b: np.ndarray) -> bool:
 
 
 def parse_layout(text: bytes):
-    """-> {layer: (gate_type, up_type, down_type, offset, blob)}, n_expert, total"""
+    """-> {layer: (gate_type, up_type, down_type, offset, blob)}, n_expert, total. Raises ConvertError
+    when the layout is truncated or its header no longer parses: a pack that corrupted reads as a
+    failed verification, not as a traceback."""
     lines = text.decode("utf-8").splitlines()
     m = re.search(r"\(n_expert (\d+), total (\d+)\)", lines[0])
+    if m is None:
+        raise ConvertError(f"experts.layout: damaged header {lines[0]!r}")
     layers = {}
-    for line in lines[1:]:
-        if line.strip() and not line.startswith("#"):
-            f = [int(x) for x in line.split()]
-            ut = f[5] if len(f) >= 6 else f[1]
-            layers[f[0]] = (f[1], ut, f[2], f[3], f[4])
+    try:
+        for line in lines[1:]:
+            if line.strip() and not line.startswith("#"):
+                f = [int(x) for x in line.split()]
+                if len(f) < 5:
+                    raise ConvertError(f"experts.layout: malformed row {line!r}")
+                ut = f[5] if len(f) >= 6 else f[1]
+                layers[f[0]] = (f[1], ut, f[2], f[3], f[4])
+    except ValueError as e:
+        raise ConvertError(f"experts.layout: damaged row {e}") from e
     return layers, int(m.group(1)), int(m.group(2))
 
 
 def parse_index(text: bytes) -> dict:
-    """dense.index -> {name: row} for the tensors the pool holds (the others are served from `gguf`)."""
+    """dense.index -> {name: row} for the tensors the pool holds (the others are served from `gguf`).
+    Raises ConvertError when a row no longer has the 5 columns a dense index writes."""
     out = {}
     for line in text.decode("utf-8").splitlines():
         if line.startswith("#") or not line.strip():
             continue
         r = line.split()
+        if len(r) < 5:
+            raise ConvertError(f"dense.index: malformed row {line!r}")
         out[r[0]] = r
     return out
 
@@ -183,7 +196,11 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     for pre in ("", "mtp/"):
         if pre + "experts.layout" in m.sections:
-            layers, n_exp, total = parse_layout(m.read(pre + "experts.layout"))
+            try:
+                layers, n_exp, total = parse_layout(m.read(pre + "experts.layout"))
+            except ConvertError as e:
+                bad(str(e))
+                continue
             if total != m.section(pre + "experts")[1]:
                 bad(f"{pre}experts.layout totals {total} bytes, the section is {m.section(pre + 'experts')[1]}")
             for l, (gt, ut, dt, off, blob) in layers.items():
@@ -220,10 +237,13 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                     if off < 0 or ln < 0 or off + ln > sec_size:
                         bad(f"mtp/dense.index: {r[0]} ({off}+{ln}) lies outside mtp/dense ({sec_size} bytes)")
                 continue
-            for name, r in parse_index(raw_idx).items():
-                if r[2] == "0" and r[4] == "0":
-                    continue           # served from `gguf`; meta.tensors places it
-                place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
+            try:
+                for name, r in parse_index(raw_idx).items():
+                    if r[2] == "0" and r[4] == "0":
+                        continue           # served from `gguf`; meta.tensors places it
+                    place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
+            except (ConvertError, ValueError) as e:
+                bad(f"{pre}dense.index: {e}")
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
     missing = [n for n in src.where if n not in where]
