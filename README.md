@@ -119,6 +119,7 @@ SINTER_SPECULATIVE=1 ./build-metal/sinter-run \
 An unknown flag, a flag without its value or a number out of range stops the start with exit code 1 and names the flag.
 The server generates one reply at a time; further requests wait, and `/health`, `/props` and `/v1/models` answer meanwhile.
 A malformed request is a `400`. An engine error after a stream has begun arrives as an SSE `error` event, without `[DONE]`.
+Requests from web pages (any with an `Origin`) are a `403`, and so is a `Host` that is not an IP address, `localhost` or the `--host` name.
 
 #### Server Endpoints
 
