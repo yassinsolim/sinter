@@ -25,7 +25,7 @@ source = { registry = "pypi" }
 
     def test_the_project_s_own_dependencies_are_named(self):
         wanted = locked_versions(self.LOCK)
-        self.assertEqual(wanted, {"httpx": "0.28.1"})
+        self.assertEqual(wanted, {"httpx": "0.28.1", "pytest": "8.4.0"})
 
     def test_a_lock_without_the_project_is_an_error(self):
         with self.assertRaises(ValueError):
