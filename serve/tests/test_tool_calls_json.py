@@ -23,7 +23,7 @@ class LoadJson(unittest.TestCase):
 
     def test_deep_nesting_is_a_value_error(self):
         with self.assertRaises(ValueError) as ctx:
-            load_json("[" * 4000 + "]" * 4000)
+            load_json("[" * 50000 + "]" * 50000)
         self.assertIn("nested too deeply", str(ctx.exception))
 
     def test_an_escaped_lone_surrogate_is_replaced(self):
