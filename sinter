@@ -20,39 +20,45 @@ from collections import namedtuple
 from pathlib import Path
 
 GIB = 1024**3
-REPO = "unsloth/Qwen4-35B-A3B-GGUF"
-DRAFT = "Qwen4-35B-A3B-DFlash2"
 ENGINE_FORMULA = "incoai/tap/splash"
+# The first release that reads and writes as fast as the README says and keeps `experts` where it is told to.
+CURRENT_ENGINE = (1, 9, 3)
 # What the engine itself asks for.
 MIN_MACOS = (26, 4)
 MIN_CHIP = 3
 # Memory the engine leaves to macOS when it starts.
 HOST_RESERVE_GIB = 2
 
-# budget: the engine's Metal memory in GiB, or None to let it size itself.
-# download_gb: the model's files. basis: where the figures come from.
-Profile = namedtuple("Profile", "variant budget download_gb summary basis")
+# A model's files are named `file`-VARIANT. draft_folder: what a local copy of its draft model is called. draft: the
+# draft's repository where the engine's own choice does not fit.
+Model = namedtuple("Model", "title repo file draft_folder draft options")
+QWEN = Model("Qwen4 35B", "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B", "Qwen4-35B-A3B-DFlash2", None, ())
+MUSE = Model(
+    "Muse Glimmer 1.5",
+    "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
+    "Muse-Glimmer-1.5-30B-Ora",
+    "Muse-Glimmer-1.5*INT4-assistant",
+    "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+    # Sharing prompts with the Neural Engine takes memory that this Mac needs for context.
+    ("--disable-ane",),
+)
+
+# budget: the engine's Metal memory in GiB, or None to let it size itself. experts: how much of that holds experts. Left
+# to itself the engine starts lower and, with other apps open, stays there. download_gb: the model's files. basis: where
+# the figures come from.
+Profile = namedtuple("Profile", "model variant budget experts download_gb summary basis")
 Mac = namedtuple("Mac", "chip ram_gib macos available_gib gpu_limit_mb")
 
+MEASURED = "measured on a 24 GB M5"
+ADVICE = "the engine's own advice, not tested here"
 PROFILES = {
     24: {
-        "balanced": Profile(
-            "UD-IQ3_XXS", 14, 28.8, "3-bit, about 9 GB left for other apps", "measured on a 24 GB M5"
-        ),
-        "fast": Profile(
-            "UD-IQ2_XXS", 14, 23.9, "2-bit, quickest, for chat rather than long coding tasks", "measured on a 24 GB M5"
-        ),
+        "balanced": Profile(QWEN, "UD-IQ3_XXS", 14, "8500M", 28.8, "3-bit, quick at everything", MEASURED),
+        "quality": Profile(MUSE, "3.1bpw", 14, None, 12.5, "3-bit, better answers in a small test, slow to read long prompts", MEASURED),
+        "fast": Profile(QWEN, "UD-IQ2_XXS", 14, "8500M", 23.9, "2-bit, for chat rather than long coding tasks", MEASURED),
     },
-    16: {
-        "balanced": Profile(
-            "UD-Q2_K_XL", None, 27.7, "2-bit, most experts stay on the SSD", "the engine's own advice, not tested here"
-        ),
-    },
-    32: {
-        "balanced": Profile(
-            "UD-Q4_K_M", None, 35.2, "4-bit", "the engine's own advice, not tested here"
-        ),
-    },
+    16: {"balanced": Profile(QWEN, "UD-Q2_K_XL", None, None, 27.7, "2-bit, most experts stay on the SSD", ADVICE)},
+    32: {"balanced": Profile(QWEN, "UD-Q4_K_M", None, None, 35.2, "4-bit", ADVICE)},
 }
 
 
@@ -112,14 +118,15 @@ def hub_cache():
     return Path(os.environ.get("HF_HUB_CACHE", f"{home}/hub")).expanduser()
 
 
-def find_model(variant, folder):
-    """The first part of the newest complete copy, in the folder or among earlier downloads, or None."""
-    complete = []
-    for place in (folder.expanduser(), hub_cache() / f"models--{REPO.replace('/', '--')}"):
-        for first in place.rglob(f"*-{variant}-00001-of-*.gguf"):
+def find_model(profile, folder):
+    """The file of the newest complete copy, its first part where it has several, in the folder or among earlier
+    downloads; or None."""
+    name = f"{profile.model.file}-{profile.variant}"
+    for place in (folder.expanduser(), hub_cache() / f"models--{profile.model.repo.replace('/', '--')}"):
+        complete = list(place.rglob(f"{name}.gguf"))
+        for first in place.rglob(f"{name}-00001-of-*.gguf"):
             total = int(first.stem.rsplit("-of-", 1)[1])
-            stem = first.name.split("-00001-of-")[0]
-            parts = [first.with_name(f"{stem}-{n:05d}-of-{total:05d}.gguf") for n in range(1, total + 1)]
+            parts = [first.with_name(f"{name}-{n:05d}-of-{total:05d}.gguf") for n in range(1, total + 1)]
             if all(part.is_file() for part in parts):
                 complete.append(first)
         if complete:
@@ -127,20 +134,28 @@ def find_model(variant, folder):
     return None
 
 
-def find_draft(folder):
-    draft = folder.expanduser() / DRAFT
-    return draft if (draft / "model.safetensors").is_file() and (draft / "config.json").is_file() else None
+def find_draft(model, folder):
+    for draft in sorted(folder.expanduser().glob(model.draft_folder)):
+        if (draft / "model.safetensors").is_file() and (draft / "config.json").is_file():
+            return draft
+    return None
 
 
-def engine_command(engine, profile, model, draft, port, extra=()):
-    command = [str(engine), "serve", "--model", f"{REPO}:{profile.variant}", "--port", str(port)]
-    if model:
-        command += ["--model-dir", str(model)]
-        if draft:
-            command += ["--draft-model", str(draft)]
-    command += ["--language-only", "--max-concurrent-requests", "1"]
+def engine_command(engine, profile, file, draft, port, current=True, extra=()):
+    """`current`: the engine is CURRENT_ENGINE or newer."""
+    model = profile.model
+    command = [str(engine), "serve", "--model", f"{model.repo}:{profile.variant}", "--port", str(port)]
+    if file:
+        command += ["--model-dir", str(file)]
+    # A local draft goes with a local model alone; the engine brings its own draft unless told of another.
+    draft = (draft if file else None) or model.draft
+    if draft:
+        command += ["--draft-model", str(draft)]
+    command += ["--language-only", "--max-concurrent-requests", "1", *model.options]
     if profile.budget:
         command += ["--max-memory", f"{profile.budget}G"]
+    if profile.experts and current:
+        command += ["--expert-memory", profile.experts]
     return command + list(extra)
 
 
@@ -191,10 +206,29 @@ def confirm(question, assume_yes):
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def engine_version(engine):
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", _run(engine, "--version"))
+    return tuple(int(part) for part in found.groups()) if found else None
+
+
+def is_current(engine):
+    """Whether the engine is recent enough for every setting here; one that does not say is taken to be."""
+    version = engine_version(engine)
+    return version is None or version >= CURRENT_ENGINE
+
+
 def find_engine(choice, assume_yes):
     engine = shutil.which(os.path.expanduser(choice))
     if engine:
-        return engine
+        if choice != "splash" or is_current(engine) or not shutil.which("brew"):
+            return engine
+        version = ".".join(map(str, engine_version(engine)))
+        wanted = ".".join(map(str, CURRENT_ENGINE))
+        if confirm(f"Splash {version} is installed; {wanted} is about a third faster. Upgrade it with Homebrew?", assume_yes):
+            subprocess.run(["brew", "upgrade", ENGINE_FORMULA], check=True)
+        else:
+            print(f"Engine: Splash {version}. For more speed: brew upgrade {ENGINE_FORMULA}")
+        return shutil.which(choice) or engine
     if choice != "splash":
         raise Refusal(f"no program at {choice}")
     install = f"brew install {ENGINE_FORMULA}"
@@ -217,27 +251,32 @@ def up(args):
     profile = choose(mac.ram_gib, args.mode)
     if not args.dry_run and port_in_use(args.port):
         raise Refusal(f"port {args.port} is in use, perhaps by a server already running; pass another --port")
-    model = find_model(profile.variant, args.models_dir)
-    draft = find_draft(args.models_dir)
+    model = find_model(profile, args.models_dir)
+    draft = find_draft(profile.model, args.models_dir)
 
-    print(f"{mac.chip}, {mac.ram_gib} GB: Qwen4 35B {profile.variant} ({profile.summary}; {profile.basis})")
+    print(f"{mac.chip}, {mac.ram_gib} GB: {profile.model.title} {profile.variant} ({profile.summary}; {profile.basis})")
     print(f"Model: {model or f'not on this Mac yet, downloads {profile.download_gb:.0f} GB'}")
     warning = memory_warning(mac, profile)
     if warning:
         print(f"Memory: {warning}")
 
     if args.dry_run:
-        print(shlex.join(engine_command(args.engine, profile, model, draft, args.port, args.engine_options)))
+        installed = shutil.which(os.path.expanduser(args.engine))
+        current = not installed or is_current(installed)
+        print(shlex.join(engine_command(args.engine, profile, model, draft, args.port, current, args.engine_options)))
         return
     engine = find_engine(args.engine, args.yes)
+    if profile.model is MUSE and not is_current(engine):
+        raise Refusal(f"--mode {args.mode} needs Splash {'.'.join(map(str, CURRENT_ENGINE))}, which fits long chats: "
+                      f"brew upgrade {ENGINE_FORMULA}")
     if not model:
         free_gb = shutil.disk_usage(Path.home()).free / 1e9
         if free_gb < profile.download_gb + 15:
             raise Refusal(f"the download is {profile.download_gb:.0f} GB and only {free_gb:.0f} GB of disk is free")
-        if not confirm(f"Download {profile.download_gb:.0f} GB from huggingface.co/{REPO}?", args.yes):
+        if not confirm(f"Download {profile.download_gb:.0f} GB from huggingface.co/{profile.model.repo}?", args.yes):
             raise Refusal("nothing downloaded; pass --yes to download without the question")
     print(f"Chat at http://127.0.0.1:{args.port} once it says Ready. Ctrl+C stops it.", flush=True)
-    command = engine_command(engine, profile, model, draft, args.port, args.engine_options)
+    command = engine_command(engine, profile, model, draft, args.port, is_current(engine), args.engine_options)
     os.execv(engine, command)
 
 
@@ -254,10 +293,14 @@ def doctor(args):
     else:
         print("GPU      macOS's default limit, which is enough: experts that do not fit stream from the SSD")
     engine = shutil.which(os.path.expanduser(args.engine))
-    print(f"Engine   {_run(engine, '--version') if engine else f'not installed; run: brew install {ENGINE_FORMULA}'}")
+    if not engine:
+        print(f"Engine   not installed; run: brew install {ENGINE_FORMULA}")
+    else:
+        advice = "" if is_current(engine) else f"; for more speed: brew upgrade {ENGINE_FORMULA}"
+        print(f"Engine   {_run(engine, '--version')}{advice}")
     for mode, each in PROFILES[tier(mac.ram_gib)].items():
-        found = find_model(each.variant, args.models_dir)
-        print(f"Model    {mode}: {each.variant}, {found or f'not here yet, {each.download_gb:.0f} GB to download'}")
+        found = find_model(each, args.models_dir)
+        print(f"Model    {mode}: {each.model.title} {each.variant}, {found or f'not here yet, {each.download_gb:.0f} GB to download'}")
     print(f"Disk     {shutil.disk_usage(Path.home()).free / 1e9:.0f} GB free")
     return 1 if blocked else 0
 
@@ -274,8 +317,8 @@ def parse(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("up", parents=[shared], help="pick a model for this Mac and serve it",
                                 epilog="Options after -- go to the engine unchanged.")
-    serve.add_argument("--mode", choices=("balanced", "fast"), default="balanced",
-                       help="balanced (default), or fast: quicker, but weaker at long coding tasks")
+    serve.add_argument("--mode", choices=("balanced", "quality", "fast"), default="balanced",
+                       help="balanced (default); quality: better answers, slow to read long prompts; fast: for chat")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--yes", action="store_true", help="install and download without asking")
     serve.add_argument("--dry-run", action="store_true", help="show what would run, and stop")

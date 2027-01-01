@@ -14,13 +14,16 @@ _loader = importlib.machinery.SourceFileLoader("sinter_launcher", _path)
 sinter = importlib.util.module_from_spec(importlib.util.spec_from_loader("sinter_launcher", _loader))
 _loader.exec_module(sinter)
 
+BALANCED = sinter.PROFILES[24]["balanced"]
+QUALITY = sinter.PROFILES[24]["quality"]
 M5_24 = sinter.Mac(chip="Apple M5", ram_gib=24, macos=(26, 6), available_gib=20.0, gpu_limit_mb=0)
 
 
 def run(argv, mac=M5_24, **patches):
     """main()'s status and output on a pretend Mac."""
     out, err = io.StringIO(), io.StringIO()
-    defaults = {"read_mac": lambda: mac, "port_in_use": lambda port: False, "largest_apps": lambda: []}
+    defaults = {"read_mac": lambda: mac, "port_in_use": lambda port: False, "largest_apps": lambda: [],
+                "engine_version": lambda engine: sinter.CURRENT_ENGINE}
     with contextlib.ExitStack() as stack:
         for name, value in {**defaults, **patches}.items():
             stack.enter_context(mock.patch.object(sinter, name, value))
@@ -76,11 +79,20 @@ class Choice(unittest.TestCase):
 class Files(ModelFolder):
     def test_a_complete_model_is_found(self):
         self.add_model()
-        self.assertEqual(sinter.find_model("UD-IQ3_XXS", self.folder).name, "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf")
+        self.assertEqual(sinter.find_model(BALANCED, self.folder).name, "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf")
+
+    def test_a_model_of_one_file_is_found(self):
+        self.add("m/Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf")
+        self.assertEqual(sinter.find_model(QUALITY, self.folder), self.folder / "m/Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf")
+
+    def test_another_model_of_the_same_variant_is_not(self):
+        self.add("m/Muse-Glimmer-1.5-UD-IQ3_XXS.gguf", "m/Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf")
+        self.assertIsNone(sinter.find_model(BALANCED, self.folder))
+        self.assertIsNone(sinter.find_model(QUALITY, self.folder))
 
     def test_a_model_still_downloading_is_not(self):
         self.add("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf.part")
-        self.assertIsNone(sinter.find_model("UD-IQ3_XXS", self.folder))
+        self.assertIsNone(sinter.find_model(BALANCED, self.folder))
 
     def test_an_earlier_download_is_found(self):
         self.add("hub/models--unsloth--Qwen4-35B-A3B-GGUF/blobs/a", "hub/models--unsloth--Qwen4-35B-A3B-GGUF/blobs/b")
@@ -89,18 +101,18 @@ class Files(ModelFolder):
         snapshot.mkdir(parents=True)
         for number, blob in ((1, "a"), (2, "b")):
             (snapshot / f"Qwen4-35B-A3B-UD-IQ3_XXS-0000{number}-of-00002.gguf").symlink_to(repo / "blobs" / blob)
-        found = sinter.find_model("UD-IQ3_XXS", self.folder / "none")
+        found = sinter.find_model(BALANCED, self.folder / "none")
         self.assertEqual(found, snapshot / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf")
 
     def test_a_missing_folder_has_no_model(self):
-        self.assertIsNone(sinter.find_model("UD-IQ3_XXS", self.folder / "none"))
-        self.assertIsNone(sinter.find_draft(self.folder / "none"))
+        self.assertIsNone(sinter.find_model(BALANCED, self.folder / "none"))
+        self.assertIsNone(sinter.find_draft(sinter.QWEN, self.folder / "none"))
 
     def test_a_draft_needs_its_weights_and_config(self):
-        self.add(f"{sinter.DRAFT}/model.safetensors")
-        self.assertIsNone(sinter.find_draft(self.folder))
-        self.add(f"{sinter.DRAFT}/config.json")
-        self.assertEqual(sinter.find_draft(self.folder), self.folder / sinter.DRAFT)
+        self.add(f"{sinter.QWEN.draft_folder}/model.safetensors")
+        self.assertIsNone(sinter.find_draft(sinter.QWEN, self.folder))
+        self.add(f"{sinter.QWEN.draft_folder}/config.json")
+        self.assertEqual(sinter.find_draft(sinter.QWEN, self.folder), self.folder / sinter.QWEN.draft_folder)
 
 
 class Up(ModelFolder):
@@ -112,6 +124,7 @@ class Up(ModelFolder):
         status, out, _ = self.up("--dry-run", "--", "--max-context", "100K")
         self.assertEqual(status, 0)
         self.assertIn("--max-memory 14G", out)
+        self.assertIn("--expert-memory 8500M", out)
         self.assertIn("-00001-of-00002.gguf", out)
         self.assertTrue(out.rstrip().endswith("--max-context 100K"))
 
@@ -119,6 +132,33 @@ class Up(ModelFolder):
         _, out, _ = self.up("--dry-run", mac=M5_24._replace(ram_gib=48))
         self.assertNotIn("--max-memory", out)
         self.assertIn("UD-Q4_K_M", out)
+
+    def test_an_older_engine_gets_no_fixed_expert_memory(self):
+        with mock.patch.object(sinter.shutil, "which", lambda name: f"/bin/{name}"):
+            _, out, _ = self.up("--dry-run", engine_version=lambda engine: (1, 8, 2))
+        self.assertIn("--max-memory 14G", out)
+        self.assertNotIn("--expert-memory", out)
+
+    def test_quality_downloads_the_small_draft_and_skips_the_neural_engine(self):
+        _, out, _ = self.up("--dry-run", "--mode", "quality")
+        self.assertIn("--draft-model meta-models/Muse-Glimmer-1.5-30B-INT4-assistant", out)
+        self.assertIn("--disable-ane", out)
+
+    def test_quality_needs_the_current_engine(self):
+        status, _, err = self.up("--mode", "quality", find_engine=lambda choice, yes: "/bin/splash",
+                                 engine_version=lambda engine: (1, 9, 1))
+        self.assertEqual(status, 1)
+        self.assertIn("needs Splash 1.9.3", err)
+
+    def test_an_old_engine_is_upgraded_only_after_a_yes(self):
+        for answer, upgrades in ((False, 0), (True, 1)):
+            ran = mock.Mock()
+            with mock.patch.object(sinter.shutil, "which", lambda name: f"/bin/{name}"), \
+                    mock.patch.object(sinter, "engine_version", lambda engine: (1, 8, 2)), \
+                    mock.patch.object(sinter, "confirm", lambda question, yes, answer=answer: answer), \
+                    mock.patch.object(sinter.subprocess, "run", ran), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sinter.find_engine("splash", False), "/bin/splash")
+            self.assertEqual(ran.call_count, upgrades)
 
     def test_low_memory_warns_and_names_the_apps(self):
         _, out, _ = self.up("--dry-run", mac=M5_24._replace(available_gib=9.0), largest_apps=lambda: ["Brave 4.0 GB"])

@@ -14,39 +14,52 @@ cd sinter
 ./sinter up
 ```
 
-`sinter up` checks the Mac, picks a version of Qwen4-35B-A3B and a memory budget that fit it, and serves a chat page and an OpenAI-compatible API at <http://127.0.0.1:8000>. It asks before it installs or downloads anything. `./sinter doctor` checks the Mac without starting anything, and `./sinter up --dry-run` shows the command it would run.
+`sinter up` checks the Mac, picks a model and a memory budget that fit it, and serves a chat page and an OpenAI-compatible API at <http://127.0.0.1:8000>. It asks before it installs or downloads anything. `./sinter doctor` checks the Mac without starting anything, and `./sinter up --dry-run` shows the command it would run.
 
 It needs an M3 or newer and macOS 26.4 or later. No build is needed: it runs the [Splash](https://github.com/incoai/splash) engine (Apache-2.0) from Homebrew, which is faster than Sinter's own Metal engine.
 
 | Mode | Model | Download | Use it for |
 |---|---|---|---|
-| `balanced` (default) | `UD-IQ3_XXS`, 3-bit | 28.8 GB | Chat and coding agents |
-| `--mode fast` | `UD-IQ2_XXS`, 2-bit | 23.9 GB | Chat |
+| `balanced` (default) | Qwen4-35B-A3B `UD-IQ3_XXS`, 3-bit | 28.8 GB | Everything, above all long prompts and coding agents |
+| `--mode quality` | [Muse Glimmer 1.5](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF) `3.1bpw` | 12.5 GB | Hard questions and code with short prompts |
+| `--mode fast` | Qwen4-35B-A3B `UD-IQ2_XXS`, 2-bit | 23.9 GB | Chat |
 
-Use `balanced` for long coding tasks. In [one tester's 40-minute coding task](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/discussions/65), a larger 2-bit version than this one scored 6.6 where the original model scored 43.1, over six runs each with a wide spread.
+Avoid `fast` for long coding tasks. In [one tester's 40-minute coding task](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/discussions/65), a larger 2-bit version than this one scored 6.6 where the original model scored 43.1, over six runs each with a wide spread.
 
 ### Why it fits
 
-- **Experts stream from the SSD.** The model uses 8 of 256 experts per layer for each token. The engine keeps the busiest ones in memory (41% of them in `balanced`) and reads the rest when needed. 93% of lookups while writing were found in memory.
+- **Experts stream from the SSD.** Qwen4 uses 8 of 256 experts per layer for each token. The engine keeps the busiest ones in memory (59% of them in `balanced`) and reads the rest when needed. 96% of lookups while writing were found in memory.
 - **The 11.5 GB n-gram table stays on the SSD.**
-- **A small draft model** (DFlash2) guesses several tokens ahead, which makes up for the SSD reads.
+- **A small draft model** guesses several tokens ahead, which makes up for the SSD reads.
 - **A 14 GiB budget** leaves about 9 GB for macOS and other apps. Raising the GPU limit (`iogpu.wired_limit_mb`) is not needed.
+- **8.5 GB of that budget is set aside for experts** (`--expert-memory 8500M`). Left on automatic, the engine kept 48% of the experts with other apps open, not 59%, and wrote code and edits 16–18% slower.
 
 ### Measured on a 24 GB M5
 
-MacBook Pro with a 10-core GPU, macOS 26.6.2, on battery, the same prompts for each engine, one run each:
+MacBook Pro with a 10-core GPU, macOS 26.6.2, on battery, other apps open. Medians of three runs, except where one is noted:
 
-| Engine and model | Writing, tok/s | Reading a 6K prompt, tok/s | Memory free while loaded |
+| Setup | Prose | Code | Editing a file | After an 8K prompt | Reading that prompt | Memory free |
+|---|---|---|---|---|---|---|
+| **`balanced`** | 57 tok/s | 79 | 85 | 50 | 1,512 tok/s | 18% |
+| `quality`, one run | 32 | 52 | 88 | 23 | 298 | 18% |
+| `fast`, one run | 75 | 102 | 82 | 70 | 1,701 | 20% |
+| `balanced` before: Splash 1.8.2, automatic | 49 | 57 | 57 | 41 | 1,083 | 24% |
+
+Plugged in, with Homebrew's 1.9.3, `balanced` wrote prose at 69 tok/s, code at 90 and edits at 98, and read the 8K prompt at 1,734 tok/s (two runs).
+
+`balanced` read a 63K prompt in 41 s and answered the next message in 0.2 s.
+
+An earlier test with other prompts, one run each, compared engines on the same Qwen4 files:
+
+| Engine | Writing, 3-bit | Writing, 2-bit | Reading a 6K prompt |
 |---|---|---|---|
-| **`sinter up`, 3-bit** | **49–61** | **1,213** | **37–38%** |
-| `sinter up --mode fast`, 2-bit | 57–79 | 1,194 | 37–38% |
-| llama.cpp 1.1.1, the same 3-bit file | 32–34 | 502 | 8–10% |
-| llama.cpp 1.1.1, the same 2-bit file | 37–39 | 542 | 31–32% |
-| Sinter's own engine, STQ 2.75 bpw | 18–24 | 86 | 26–28% |
+| Splash 1.8.2 | 49–61 tok/s | 57–79 tok/s | 1,194–1,213 tok/s |
+| llama.cpp 1.1.1 | 32–34 | 37–39 | 502–542 |
+| Sinter's own engine, STQ 2.75 bpw | 18–24 | | 86 |
 
-With a 25K prompt, `sinter up` read at about 1,150 tok/s and wrote at 52 tok/s in 3-bit and 68 in 2-bit. Splash was version 1.8.2.
+**Answers.** On 12 small coding, math and lookup tasks that grade themselves, run twice at low reasoning effort, `quality` passed 23 and `balanced` 20 of 24. `quality` wrote about a third as many tokens, so it finished in 100 s a run where `balanced` took 167 s. That is too few tasks to rank the models in general.
 
-16 GB and 32 GB or larger Macs get the file Splash's documentation recommends and its automatic memory sizing. Those are not tested here.
+These figures are from Splash 1.9.3, built from its source. 16 GB and 32 GB or larger Macs get the file Splash's documentation recommends and its automatic memory sizing, which are not tested here.
 
 ---
 
