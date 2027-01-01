@@ -2,6 +2,7 @@
 
     python3 -m pytest tools/test_resplit_plan.py
 """
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -67,12 +68,12 @@ class PartPlan(unittest.TestCase):
 
     def test_paths_name_the_pack(self):
         one = M.PartPlan({"a": (16, b"\0" * 32)}, M.plan_parts([("a", 16)], limit_of(16)))
-        self.assertEqual(one.paths("d", "m"), ["d/m.basalt".replace("/", "\\")])
+        self.assertEqual(one.paths("d", "m"), [os.path.join("d", "m.basalt")])
         many = M.PartPlan({"a": (16, b"\0" * 32), "b": (16, b"\0" * 32)},
                           M.plan_parts([("a", 16), ("b", 16)], M.HEADER_BYTES + M.SECTION_ALIGN + 16))
         paths = many.paths("d", "m")
-        self.assertEqual(paths[0], "d" + "\\m-01.basalt")
-        self.assertEqual(paths[1], "d" + "\\m-02.basalt")
+        self.assertEqual(paths[0], os.path.join("d", "m-01.basalt"))
+        self.assertEqual(paths[1], os.path.join("d", "m-02.basalt"))
 
 
 if __name__ == "__main__":

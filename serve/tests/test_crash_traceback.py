@@ -45,7 +45,8 @@ class CrashTraceback(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
                               timeout=120)
         self.assertEqual(expected_code, proc.returncode, proc.stderr)
-        self.assertIn("fatal exception", proc.stderr)
+        # POSIX names the signal in the "Fatal Python error" line; the faulthandler report is the same
+        self.assertRegex(proc.stderr, r"(?i)fatal (python error|exception)")
         self.assertIn("<string>", proc.stderr)   # the Python frame that was running, not only the signal name
 
 
