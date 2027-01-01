@@ -330,6 +330,18 @@ class Refusals(ServerCase):
                 s.sendall(f"POST /v1/chat/completions HTTP/1.1\r\n{headers}\r\n\r\n5\r\nhello\r\n0\r\n\r\n".encode())
                 self.assertEqual(int(s.makefile("rb").readline().split()[1]), status)
 
+    def test_a_web_page_is_refused(self):
+        for headers in ({"Origin": "https://example.com"}, {"Origin": "null"}, {"Host": "example.com"},
+                        {"Host": "127.0.0.1.example.com:8080"}, {"Host": ""}):
+            for method, path in (("GET", "/v1/models"), ("POST", "/models/unload"), ("POST", "/v1/completions")):
+                with self.subTest(headers=headers, path=path):
+                    self.assertEqual(self.request(method, path, {"prompt": "hi"}, headers).status, 403)
+        self.assertEqual(self.events("load"), [])
+
+    def test_the_servers_own_names_are_served(self):
+        for host in ("127.0.0.1", "LocalHost:8080", "192.168.1.5:8080", "[::1]:8080"):
+            self.assertEqual(self.request("GET", "/health", headers={"Host": host}).status, 200, host)
+
 
 class Connections(ServerCase):
     def open_chat(self, **body) -> socket.socket:

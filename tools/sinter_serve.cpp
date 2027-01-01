@@ -20,6 +20,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -79,6 +80,7 @@ const char* reason_phrase(int status) {
     switch (status) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 408: return "Request Timeout";
         case 411: return "Length Required";
@@ -137,8 +139,20 @@ size_t content_length(std::string_view value) {
     return n;
 }
 
-/// Reads one request: false when the client left before it was complete.
-bool read_request(int fd, Request& out) {
+/// Whether a Host header names this machine or an address: a web page can point a name of its own at the server, and
+/// would then be taken for the server's own page.
+bool host_allowed(std::string_view value, const std::string& own) {
+    std::string host(sinter::trimmed(value));
+    if (host.starts_with('[')) return host.find(']') != host.npos;   // an IPv6 address
+    host.resize(std::min(host.size(), host.find(':')));
+    in_addr address{};
+    return ::strcasecmp(host.c_str(), "localhost") == 0 || ::strcasecmp(host.c_str(), own.c_str()) == 0 ||
+           ::inet_pton(AF_INET, host.c_str(), &address) == 1;
+}
+
+/// Reads one request to the server at `own`: false when the client left before it was complete. What a web page sends
+/// is refused: a browser names the page in Origin, and no page is served here.
+bool read_request(int fd, const std::string& own, Request& out) {
     std::string raw;
     size_t header_end;
     while ((header_end = raw.find("\r\n\r\n")) == std::string::npos) {
@@ -160,6 +174,9 @@ bool read_request(int fd, Request& out) {
         if (::strncasecmp(line.c_str(), "Content-Length:", 15) == 0) length = content_length(std::string_view(line).substr(15));
         if (::strncasecmp(line.c_str(), "Transfer-Encoding:", 18) == 0)
             throw HttpError{411, "send the body with a Content-Length, not a Transfer-Encoding"};
+        if (::strncasecmp(line.c_str(), "Origin:", 7) == 0) throw HttpError{403, "requests from web pages are not served"};
+        if (::strncasecmp(line.c_str(), "Host:", 5) == 0 && !host_allowed(std::string_view(line).substr(5), own))
+            throw HttpError{403, "the Host is not this server: use its address, localhost or the --host name"};
     }
     out.body = raw.substr(header_end + 4);
     while (out.body.size() < length)
@@ -274,6 +291,7 @@ struct ServerState {
     std::string metallib_path;
     std::string alias = "qwen4-local";
     std::string cache_dir;
+    std::string host = "127.0.0.1";
     std::string ple_override;
     std::string ple_dtype = "bf16";
     uint32_t max_seq = 65536;
@@ -428,7 +446,7 @@ void serve_connection(ServerState& st, int fd) {
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     try {
         Request request;
-        if (read_request(fd, request)) handle_request(st, fd, request);
+        if (read_request(fd, st.host, request)) handle_request(st, fd, request);
     } catch (const HttpError& e) {
         refuse(fd, e);
     } catch (const BadRequest& e) {
@@ -514,12 +532,7 @@ struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-struct Options {
-    std::string host = "127.0.0.1";
-    uint16_t port = 8080;
-};
-
-void parse_args(int argc, char** argv, ServerState& st, Options& opt) {
+void parse_args(int argc, char** argv, ServerState& st, uint16_t& port) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto next = [&]() -> std::string {
@@ -538,8 +551,8 @@ void parse_args(int argc, char** argv, ServerState& st, Options& opt) {
         if (a == "--model" || a == "-m") st.model_path = next();
         else if (a == "--metallib") st.metallib_path = next();
         else if (a == "--alias" || a == "-a") st.alias = next();
-        else if (a == "--host") opt.host = next();
-        else if (a == "--port" || a == "-p") opt.port = uint16_t(number(1, 65535));
+        else if (a == "--host") st.host = next();
+        else if (a == "--port" || a == "-p") port = uint16_t(number(1, 65535));
         else if (a == "--ctx-size" || a == "-c") st.max_seq = number(1, kMax);
         else if (a == "--sleep-idle-seconds") st.idle_seconds = number(0, kMax);
         else if (a == "--cache-dir") st.cache_dir = next();
@@ -556,9 +569,9 @@ void parse_args(int argc, char** argv, ServerState& st, Options& opt) {
 
 int main(int argc, char** argv) {
     ServerState st;
-    Options opt;
+    uint16_t port = 8080;
     try {
-        parse_args(argc, argv, st, opt);
+        parse_args(argc, argv, st, port);
     } catch (const UsageError& e) {
         std::fprintf(stderr,
                      "sinter-serve: %s\n"
@@ -571,10 +584,10 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
     std::signal(SIGPIPE, SIG_IGN);
 
-    const int sfd = listen_on(opt.host, opt.port);
+    const int sfd = listen_on(st.host, port);
     if (sfd < 0) return 1;
     std::fprintf(stderr, "[sinter-serve] Listening on http://%s:%u (model=%s, ctx=%u, idle=%us, unloaded)\n",
-                 opt.host.c_str(), opt.port, st.alias.c_str(), st.max_seq, st.idle_seconds);
+                 st.host.c_str(), port, st.alias.c_str(), st.max_seq, st.idle_seconds);
 
     std::thread reaper([&]() {
         while (!g_stop.load()) {
