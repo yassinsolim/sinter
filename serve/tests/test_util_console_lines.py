@@ -4,13 +4,7 @@ import os
 import unittest
 from unittest import mock
 
-from serve.util.console import tagged
-
-
-def with_env(**env):
-    class Case(unittest.TestCase):
-        pass
-    return Case
+from serve.util.console import color_on, palette, tagged
 
 
 def fresh(**env):
@@ -38,12 +32,10 @@ class ColorOn(unittest.TestCase):
 
     def test_truecolor_chooses_its_palette(self):
         with fresh(COLORTERM="truecolor"):
-            from serve.util.console import palette
             self.assertTrue(palette()["ok"].startswith("\x1b[1;38;2;"))
 
     def test_a_plain_terminal_uses_the_short_codes(self):
         with fresh(COLORTERM=""):
-            from serve.util.console import palette
             self.assertEqual(palette()["ok"], "\x1b[1;92m")
 
 
