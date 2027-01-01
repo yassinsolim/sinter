@@ -9,8 +9,8 @@ class CheckedMaxTokens(unittest.TestCase):
         self.assertEqual(_checked_max_tokens({"max_tokens": 3, "max_completion_tokens": 9},
                                              "max_completion_tokens", "max_tokens"), 9)
 
-    def test_zero_and_minus_one_mean_the_rest_of_the_context(self):
-        self.assertEqual(_checked_max_tokens({"max_tokens": -1}, "max_tokens"), 0)
+    def test_a_set_value_is_kept_as_it_is_written(self):
+        self.assertEqual(_checked_max_tokens({"max_tokens": -1}, "max_tokens"), -1)
         self.assertEqual(_checked_max_tokens({"max_tokens": 0}, "max_tokens"), 0)
 
     def test_a_bool_is_not_a_size(self):
