@@ -24,8 +24,8 @@ class InfoFacts(unittest.TestCase):
     def test_a_negative_number_is_a_number(self):
         self.assertEqual(info_facts("INFO left=-3")["left"], -3)
 
-    def test_a_word_without_a_value_is_a_string(self):
-        self.assertEqual(info_facts("INFO warm")[""], "")
+    def test_a_word_without_a_value_keeps_an_empty_value(self):
+        self.assertEqual(info_facts("INFO warm"), {"warm": ""})
 
 
 class ConversationFacts(unittest.TestCase):
