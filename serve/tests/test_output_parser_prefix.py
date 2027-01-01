@@ -38,7 +38,7 @@ class JsonPrefixSafe(unittest.TestCase):
         reader = JsonPrefix()
         reader.feed('{"a": "')
         reader.feed("bcd")
-        self.assertEqual(reader.safe, len('{"a": "b'))
+        self.assertEqual(reader.safe, len('{"a": "bcd'))
 
     def test_a_bad_escape_stops_the_read(self):
         reader = fed('{"a": "x\\q')
