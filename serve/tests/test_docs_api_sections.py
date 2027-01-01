@@ -13,7 +13,7 @@ class QueryTerms(unittest.TestCase):
         self.assertEqual(query_terms("models"), ["model"])
 
     def test_all_filler_words_still_give_the_words(self):
-        self.assertEqual(query_terms("how to"), ["how"])
+        self.assertEqual(query_terms("how to"), ["how", "to"])
 
     def test_a_dashed_flag_stays_one_word(self):
         self.assertEqual(query_terms("gpu-mode"), ["gpu-mode"])
