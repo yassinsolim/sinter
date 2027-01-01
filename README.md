@@ -16,6 +16,10 @@ cd sinter
 
 `sinter up` checks the Mac, picks a model and a memory budget that fit it, and serves a chat page and an OpenAI-compatible API at <http://127.0.0.1:8000>. It asks before it installs or downloads anything. `./sinter doctor` checks the Mac without starting anything, and `./sinter up --dry-run` shows the command it would run.
 
+Chats resume fast after a restart: the engine keeps what it has read of them, encrypted, in `~/Library/Caches/Splash`, in up to a quarter of the free disk space and at most 32 GiB. `--no-saved-chats` saves nothing after the server stops; chats saved earlier go after 14 days unused, or when you delete the folder.
+
+Qwen4 sometimes ends a turn while still thinking, which a coding agent takes for a finished one. The launcher turns on the engine's guard against that (`--strict-thinking auto`).
+
 It needs an M3 or newer and macOS 26.4 or later. No build is needed: it runs the [Splash](https://github.com/incoai/splash) engine (Apache-2.0) from Homebrew, which is faster than Sinter's own Metal engine.
 
 | Mode | Model | Download | Use it for |
@@ -48,6 +52,23 @@ MacBook Pro with a 10-core GPU, macOS 26.6.2, on battery, other apps open. Media
 Plugged in, with Homebrew's 1.9.3, `balanced` wrote prose at 69 tok/s, code at 90 and edits at 98, and read the 8K prompt at 1,734 tok/s (two runs).
 
 `balanced` read a 63K prompt in 41 s and answered the next message in 0.2 s.
+
+Time to the first token of a 24K-token prompt the server had read before it was restarted, one or two runs each:
+
+| Mode | Saved chats | `--no-saved-chats` |
+|---|---|---|
+| `balanced` | 0.5–0.6 s | 15.4 s |
+| `quality` | 0.3 s | 84 s (its first read) |
+
+**What did not help.** Against `balanced`, averaged over the four writing tests, with the range that noise allows:
+
+| Change | Writing speed | Rounds |
+|---|---|---|
+| 15 GiB, 9500M for experts | +4% ± 8 | 6 |
+| 16 GiB, 10500M for experts | +3% ± 7, with 12% of memory left free | 3 |
+| 14 GiB, 9000M for experts | +4% ± 5 | 3 |
+| [RadixArk's draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | +1% ± 4 | 3 |
+| 256 MB for the n-gram table (`--ple-memory 256M`) | −3% ± 1 | 3 |
 
 An earlier test with other prompts, one run each, compared engines on the same Qwen4 files:
 

@@ -138,6 +138,17 @@ class Up(ModelFolder):
             _, out, _ = self.up("--dry-run", engine_version=lambda engine: (1, 8, 2))
         self.assertIn("--max-memory 14G", out)
         self.assertNotIn("--expert-memory", out)
+        self.assertNotIn("--persistent-cache", out)
+        self.assertNotIn("--strict-thinking", out)
+
+    def test_chats_are_saved_unless_told_not_to(self):
+        for flags, saved in (([], True), (["--no-saved-chats"], False)):
+            _, out, _ = self.up("--dry-run", *flags)
+            self.assertEqual("--persistent-cache" in out, saved)
+
+    def test_an_agent_turn_does_not_end_while_qwen_thinks(self):
+        self.assertIn("--strict-thinking auto", self.up("--dry-run")[1])
+        self.assertNotIn("--strict-thinking", self.up("--dry-run", "--mode", "quality")[1])
 
     def test_quality_downloads_the_small_draft_and_skips_the_neural_engine(self):
         _, out, _ = self.up("--dry-run", "--mode", "quality")

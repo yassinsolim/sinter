@@ -30,9 +30,17 @@ MIN_CHIP = 3
 HOST_RESERVE_GIB = 2
 
 # A model's files are named `file`-VARIANT. draft_folder: what a local copy of its draft model is called. draft: the
-# draft's repository where the engine's own choice does not fit.
+# draft's repository where the engine's own choice does not fit. options: for CURRENT_ENGINE and newer.
 Model = namedtuple("Model", "title repo file draft_folder draft options")
-QWEN = Model("Qwen4 35B", "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B", "Qwen4-35B-A3B-DFlash2", None, ())
+QWEN = Model(
+    "Qwen4 35B",
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "Qwen4-35B-A3B",
+    "Qwen4-35B-A3B-DFlash2",
+    None,
+    # In requests with tools: it can end a turn while still thinking, which an agent takes for a finished one.
+    ("--strict-thinking", "auto"),
+)
 MUSE = Model(
     "Muse Glimmer 1.5",
     "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF",
@@ -141,8 +149,8 @@ def find_draft(model, folder):
     return None
 
 
-def engine_command(engine, profile, file, draft, port, current=True, extra=()):
-    """`current`: the engine is CURRENT_ENGINE or newer."""
+def engine_command(engine, profile, file, draft, port, current=True, save_chats=True, extra=()):
+    """`current`: the engine is CURRENT_ENGINE or newer. Before that it saved chats unencrypted."""
     model = profile.model
     command = [str(engine), "serve", "--model", f"{model.repo}:{profile.variant}", "--port", str(port)]
     if file:
@@ -151,11 +159,15 @@ def engine_command(engine, profile, file, draft, port, current=True, extra=()):
     draft = (draft if file else None) or model.draft
     if draft:
         command += ["--draft-model", str(draft)]
-    command += ["--language-only", "--max-concurrent-requests", "1", *model.options]
+    command += ["--language-only", "--max-concurrent-requests", "1"]
     if profile.budget:
         command += ["--max-memory", f"{profile.budget}G"]
-    if profile.experts and current:
-        command += ["--expert-memory", profile.experts]
+    if current:
+        command += model.options
+        if profile.experts:
+            command += ["--expert-memory", profile.experts]
+        if save_chats:
+            command.append("--persistent-cache")
     return command + list(extra)
 
 
@@ -263,7 +275,7 @@ def up(args):
     if args.dry_run:
         installed = shutil.which(os.path.expanduser(args.engine))
         current = not installed or is_current(installed)
-        print(shlex.join(engine_command(args.engine, profile, model, draft, args.port, current, args.engine_options)))
+        print(shlex.join(engine_command(args.engine, profile, model, draft, args.port, current, args.save_chats, args.engine_options)))
         return
     engine = find_engine(args.engine, args.yes)
     if profile.model is MUSE and not is_current(engine):
@@ -275,8 +287,11 @@ def up(args):
             raise Refusal(f"the download is {profile.download_gb:.0f} GB and only {free_gb:.0f} GB of disk is free")
         if not confirm(f"Download {profile.download_gb:.0f} GB from huggingface.co/{profile.model.repo}?", args.yes):
             raise Refusal("nothing downloaded; pass --yes to download without the question")
+    current = is_current(engine)
+    if current and args.save_chats:
+        print("Chats: saved encrypted in ~/Library/Caches/Splash, so they resume fast after a restart; --no-saved-chats stops that")
     print(f"Chat at http://127.0.0.1:{args.port} once it says Ready. Ctrl+C stops it.", flush=True)
-    command = engine_command(engine, profile, model, draft, args.port, is_current(engine), args.engine_options)
+    command = engine_command(engine, profile, model, draft, args.port, current, args.save_chats, args.engine_options)
     os.execv(engine, command)
 
 
@@ -320,6 +335,7 @@ def parse(argv):
     serve.add_argument("--mode", choices=("balanced", "quality", "fast"), default="balanced",
                        help="balanced (default); quality: better answers, slow to read long prompts; fast: for chat")
     serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--no-saved-chats", dest="save_chats", action="store_false", help="keep nothing of a chat after the server stops")
     serve.add_argument("--yes", action="store_true", help="install and download without asking")
     serve.add_argument("--dry-run", action="store_true", help="show what would run, and stop")
     serve.set_defaults(run=up)
