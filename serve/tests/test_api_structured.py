@@ -45,8 +45,7 @@ class CheckFormat(unittest.TestCase):
 
 class AnthropicFormat(unittest.TestCase):
     def test_an_output_config_reaches_the_same_checks(self):
-        req = {"output_config": {"format": {"type": "json_schema", "json_schema": {
-            "name": "a", "schema": {"type": "object"}}}}}
+        req = {"output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
         self.assertTrue(anthropic_format(req))
 
     def test_a_plain_config_is_none(self):
