@@ -13,9 +13,8 @@ from serve.engine.modelfile import (
 
 class SamplingDefaults(unittest.TestCase):
     def test_the_model_s_sampling_becomes_the_request_fields(self):
-        meta = {"gguf_kv": {key: (n + 1) / 10 for key, _ in GGUF_SAMPLING.items()}}
-        defaults = sampling_defaults(meta)
-        self.assertEqual(list(defaults), [field for _, field in GGUF_SAMPLING.items()])
+        meta = {"gguf_kv": {key: 0.9 for key in GGUF_SAMPLING}}
+        self.assertEqual(sampling_defaults(meta), dict.fromkeys((f for _, f in GGUF_SAMPLING.items()), 0.9))
 
     def test_an_unset_key_is_left_out(self):
         defaults = sampling_defaults({"gguf_kv": {"general.sampling.temp": 0.5}})
@@ -44,11 +43,11 @@ class ConversationDir(unittest.TestCase):
         self.assertEqual(with_conversation_dir(words, Path("/cache")), words)
 
 
-class ModelSpec(unittest.TestCase):
+class ModelSpecDefaults(unittest.TestCase):
     def test_a_spec_defaults_to_no_vision(self):
         spec = ModelSpec(path="/models/q.bin")
         self.assertIsNone(spec.alias)
-        self.assertFalse(spec.vision)
+        self.assertEqual(spec.vision, False)
 
     def test_the_cache_root_is_under_the_home(self):
         self.assertEqual(cache_root(), Path.home() / ".cache" / "basalt")
